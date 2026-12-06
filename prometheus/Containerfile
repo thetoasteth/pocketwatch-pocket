@@ -1,0 +1,16 @@
+# PocketWatch Prometheus service: read-only Ethereum metrics scraper.
+# Pinned official LTS multi-arch (arm64 + amd64) image, non-root user.
+FROM docker.io/prom/prometheus:v3.5.0
+
+USER root
+COPY render-config.sh /usr/local/bin/render-config.sh
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/render-config.sh /usr/local/bin/entrypoint.sh \
+ && mkdir -p /prometheus /tmp \
+ && chmod 1777 /tmp \
+ && chown 65534:65534 /prometheus
+
+USER 65534:65534
+EXPOSE 9090
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

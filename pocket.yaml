@@ -1,0 +1,77 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: pocketwatch
+  name: "PocketWatch"
+  version: "1.0.0"
+  description: Read-only Ethereum solo-staking console with validator tracking, attestation ribbons, self-hosted alerts, Prometheus, and Grafana dashboards.
+compatibility:
+  architectures: [arm64, amd64]
+compose:
+  file: compose.yaml
+  entrypoint:
+    service: pocketwatch
+    port: 8080
+    healthcheck: /health
+volumes:
+  pocketwatch-data:
+    type: managed
+    backupPolicy: auto
+    workload: generic
+  prometheus-data:
+    type: managed
+    backupPolicy: exclude
+    workload: database
+  grafana-data:
+    type: managed
+    backupPolicy: auto
+    workload: generic
+runtimeVariables:
+  - name: BEACON_API_URL
+    kind: plain
+    required: false
+    purpose: Read-only Ethereum Beacon Node REST API URL (e.g. http://<node-ip>:5052) for validator duties, attestation effectiveness, sync committees, balances, and withdrawals.
+  - name: VALIDATOR_INDICES
+    kind: plain
+    required: false
+    purpose: Comma-separated Ethereum validator indices or 0x public keys to watch (also editable inside the PocketWatch UI).
+  - name: EL_METRICS_URL
+    kind: plain
+    required: false
+    purpose: Execution client read-only Prometheus metrics URL (e.g. http://<node-ip>:6060/debug/metrics/prometheus or http://<node-ip>:9001/metrics).
+  - name: CL_METRICS_URL
+    kind: plain
+    required: false
+    purpose: Consensus/beacon node read-only Prometheus metrics URL (e.g. http://<node-ip>:5054/metrics).
+  - name: VC_METRICS_URL
+    kind: plain
+    required: false
+    purpose: Validator client read-only Prometheus metrics URL (e.g. http://<node-ip>:5064/metrics).
+  - name: NODE_EXPORTER_URL
+    kind: plain
+    required: false
+    purpose: Host node_exporter metrics URL for CPU, RAM, NVMe, and network stats (e.g. http://<node-ip>:9100/metrics).
+  - name: MEV_BOOST_METRICS_URL
+    kind: plain
+    required: false
+    purpose: Optional MEV-Boost read-only Prometheus metrics URL (e.g. http://<node-ip>:18551/metrics).
+  - name: SCRAPE_INTERVAL
+    kind: plain
+    required: false
+    purpose: Prometheus scrape interval duration (default 15s).
+  - name: NODE_LABEL
+    kind: plain
+    required: false
+    purpose: Friendly display name for this validator node (default local-validator).
+  - name: ALERT_WEBHOOK_URL
+    kind: secret
+    required: false
+    purpose: Optional Discord webhook or generic JSON webhook URL for validator and node alerts.
+  - name: TELEGRAM_BOT_TOKEN
+    kind: secret
+    required: false
+    purpose: Optional Telegram bot token for push alerts.
+  - name: TELEGRAM_CHAT_ID
+    kind: plain
+    required: false
+    purpose: Optional Telegram chat ID to receive validator alerts.

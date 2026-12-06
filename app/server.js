@@ -1,0 +1,435 @@
+import http from "node:http";
+import net from "node:net";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { createStore } from "./lib/store.js";
+import { createPrometheusClient, createEmptyPrometheusSnapshot } from "./lib/prometheus.js";
+import { createBeaconClient, computeClockPosition } from "./lib/beacon.js";
+import { createAlertManager } from "./lib/alerts.js";
+import { createReleaseChecker } from "./lib/releases.js";
+import { buildSampleSnapshot } from "./lib/demo.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(__dirname, "public");
+const MAX_BODY_BYTES = 64 * 1024;
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json; charset=utf-8",
+  ".ico": "image/x-icon",
+};
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+function isSameOriginMutation(req) {
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+  const origin = req.headers.origin;
+  const host = req.headers["x-forwarded-host"] || req.headers.host;
+  if (origin && host) {
+    try {
+      const parsedOrigin = new URL(origin);
+      if (parsedOrigin.host !== host) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readJsonBody(req) {
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  if (ct && !ct.includes("application/json")) {
+    throw Object.assign(new Error("Content-Type must be application/json"), { statusCode: 415 });
+  }
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      throw Object.assign(new Error("Request body too large"), { statusCode: 413 });
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error("Invalid JSON body"), { statusCode: 400 });
+  }
+}
+
+function serveStatic(req, res, pathname) {
+  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const resolved = path.resolve(PUBLIC_DIR, rel);
+  if (!resolved.startsWith(PUBLIC_DIR + path.sep) && resolved !== PUBLIC_DIR) {
+    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Forbidden");
+    return;
+  }
+  fs.readFile(resolved, (err, data) => {
+    if (err) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not found");
+      return;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const isCodeOrHtml = ext === ".html" || ext === ".css" || ext === ".js";
+    res.writeHead(200, {
+      "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+      "Cache-Control": isCodeOrHtml ? "no-cache" : "public, max-age=300",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(data);
+  });
+}
+
+function proxyToGrafana(req, res, grafanaUrl, httpRequestImpl = http.request) {
+  let target;
+  try {
+    target = new URL(grafanaUrl);
+  } catch {
+    sendJson(res, 502, { error: "Invalid GRAFANA_URL configuration" });
+    return;
+  }
+
+  const incomingHost = req.headers["x-forwarded-host"] || req.headers.host || target.host;
+  const incomingProto = req.headers["x-forwarded-proto"] || "http";
+
+  const headers = { ...req.headers };
+  headers.host = incomingHost;
+  headers["x-forwarded-host"] = incomingHost;
+  headers["x-forwarded-proto"] = incomingProto;
+  headers["x-forwarded-for"] = req.socket?.remoteAddress || "127.0.0.1";
+
+  const proxyReq = httpRequestImpl(
+    {
+      hostname: target.hostname,
+      port: target.port || (target.protocol === "https:" ? 443 : 80),
+      path: req.url,
+      method: req.method,
+      headers,
+      timeout: 30000,
+    },
+    (proxyRes) => {
+      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+      proxyRes.pipe(res);
+    },
+  );
+
+  proxyReq.on("error", () => {
+    if (!res.headersSent) {
+      res.writeHead(503, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(
+        '<!doctype html><meta charset="utf-8"><title>Grafana Starting</title><body style="font-family:system-ui;background:#090c10;color:#e6edf3;padding:2rem"><h2>Grafana is starting up…</h2><p>The local Grafana container is not accepting requests yet. Refresh in a few seconds or return to <a href="/" style="color:#e5a93b">PocketWatch</a>.</p></body>',
+      );
+    }
+  });
+
+  req.pipe(proxyReq);
+}
+
+function proxyGrafanaUpgrade(req, socket, head, grafanaUrl) {
+  let target;
+  try {
+    target = new URL(grafanaUrl);
+  } catch {
+    socket.destroy();
+    return;
+  }
+  const upstream = net.connect(Number(target.port) || 3000, target.hostname, () => {
+    const rawHeaders = [];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      rawHeaders.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+    }
+    upstream.write(`${req.method} ${req.url} HTTP/${req.httpVersion}\r\n${rawHeaders.join("\r\n")}\r\n\r\n`);
+    if (head && head.length) upstream.write(head);
+    upstream.pipe(socket);
+    socket.pipe(upstream);
+  });
+  upstream.on("error", () => socket.destroy());
+  socket.on("error", () => upstream.destroy());
+}
+
+export function createApp({
+  dataDir = process.env.DATA_DIR || "/data",
+  prometheusUrl = process.env.PROMETHEUS_URL || "http://prometheus:9090",
+  grafanaUrl = process.env.GRAFANA_URL || "http://grafana:3000",
+  nodeLabel = process.env.NODE_LABEL || "local-validator",
+  pollIntervalMs = Number(process.env.POLL_INTERVAL_MS || 15000),
+  env = process.env,
+  fetchImpl,
+  fetchReleaseImpl,
+  httpRequestImpl = http.request,
+} = {}) {
+  const store = createStore({ dataDir, env });
+  const prometheus = createPrometheusClient({ baseUrl: prometheusUrl });
+  const beacon = createBeaconClient({ store, ...(fetchImpl ? { fetchImpl } : {}) });
+  const alertManager = createAlertManager({
+    store,
+    nodeLabel,
+    ...(fetchImpl ? { fetchImpl } : {}),
+  });
+  const releaseChecker = createReleaseChecker({
+    dataDir,
+    ...(fetchReleaseImpl ? { fetchReleaseImpl } : {}),
+  });
+
+  let latestSnapshot = {
+    sample: false,
+    nodeLabel,
+    beacon: {
+      configured: Boolean(store.getEffectiveBeaconUrl()),
+      connected: false,
+      error: null,
+      fetchedAt: null,
+      clock: computeClockPosition(),
+      node: null,
+      finality: null,
+      syncCommittee: { watchedInCommittee: [] },
+      validators: [],
+      proposals: store.getState().history.proposals,
+      withdrawals: store.getState().history.withdrawals,
+    },
+    prometheus: createEmptyPrometheusSnapshot(),
+    alerts: {
+      active: Object.values(store.getState().alerts.active),
+      incidents: store.getState().alerts.incidents.slice(0, 100),
+    },
+    updates: {
+      consensus: null,
+      execution: null,
+    },
+  };
+
+  let pollInFlight = null;
+
+  async function refresh() {
+    if (pollInFlight) return pollInFlight;
+    pollInFlight = (async () => {
+      try {
+        const [promSnap, beaconSnap] = await Promise.all([
+          prometheus.collectSnapshot(),
+          beacon.collectSnapshot(),
+        ]);
+        const updatesSnap = await releaseChecker.checkStack({
+          consensusVersion: beaconSnap.node?.version || "",
+          executionVersion: promSnap.execution?.version || "",
+          executionHint: promSnap.execution?.clientHint || "",
+        });
+        const alertsSnap = await alertManager.evaluateAndNotify({
+          beacon: beaconSnap,
+          prometheus: promSnap,
+          updates: updatesSnap,
+        });
+        latestSnapshot = {
+          sample: false,
+          nodeLabel,
+          beacon: beaconSnap,
+          prometheus: promSnap,
+          alerts: alertsSnap,
+          updates: updatesSnap,
+        };
+      } finally {
+        pollInFlight = null;
+      }
+      return latestSnapshot;
+    })();
+    return pollInFlight;
+  }
+
+  let pollTimer = null;
+  function startPolling() {
+    if (pollIntervalMs <= 0) return;
+    refresh().catch(() => {});
+    pollTimer = setInterval(() => {
+      refresh().catch(() => {});
+    }, pollIntervalMs);
+    if (typeof pollTimer.unref === "function") pollTimer.unref();
+  }
+
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  async function handleRequest(req, res) {
+    try {
+      const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+      const pathname = url.pathname;
+
+      // Proxy Grafana subpath cleanly
+      if (pathname === "/grafana") {
+        res.writeHead(302, { Location: "/grafana/" });
+        res.end();
+        return;
+      }
+      if (pathname.startsWith("/grafana/")) {
+        proxyToGrafana(req, res, grafanaUrl, httpRequestImpl);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/health") {
+        sendJson(res, 200, {
+          ok: true,
+          service: "pocketwatch",
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/snapshot") {
+        const useSample = url.searchParams.get("sample") === "1";
+        if (useSample) {
+          sendJson(res, 200, {
+            ...buildSampleSnapshot({ nodeLabel }),
+            settings: store.getSafeSettingsView(),
+          });
+          return;
+        }
+        sendJson(res, 200, {
+          ...latestSnapshot,
+          settings: store.getSafeSettingsView(),
+        });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/settings") {
+        sendJson(res, 200, store.getSafeSettingsView());
+        return;
+      }
+
+      // Guard all state-changing API routes against CSRF / cross-origin writes
+      if (pathname.startsWith("/api/") && req.method !== "GET" && req.method !== "HEAD") {
+        if (!isSameOriginMutation(req)) {
+          sendJson(res, 403, { error: "Cross-origin write request rejected" });
+          return;
+        }
+      }
+
+      if (req.method === "POST" && pathname === "/api/refresh") {
+        const snap = await refresh();
+        sendJson(res, 200, { ...snap, settings: store.getSafeSettingsView() });
+        return;
+      }
+
+      if (req.method === "PUT" && pathname === "/api/settings") {
+        const body = await readJsonBody(req);
+        const updated = store.updateSettings(body);
+        refresh().catch(() => {});
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/validators") {
+        const body = await readJsonBody(req);
+        const input = body.validators !== undefined ? body.validators : body.validator;
+        const result = store.addValidators(input);
+        refresh().catch(() => {});
+        sendJson(res, 200, {
+          validators: result.validators,
+          added: result.added,
+          skipped: result.skipped,
+        });
+        return;
+      }
+
+      if (req.method === "DELETE" && pathname.startsWith("/api/validators/")) {
+        const id = decodeURIComponent(pathname.slice("/api/validators/".length));
+        const list = store.removeValidator(id);
+        refresh().catch(() => {});
+        sendJson(res, 200, { validators: list });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/alerts/test") {
+        const deliveries = await alertManager.sendTestAlert();
+        sendJson(res, 200, { ok: true, deliveries });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/alerts/acknowledge") {
+        const active = alertManager.acknowledgeAll();
+        latestSnapshot.alerts.active = active;
+        sendJson(res, 200, { active });
+        return;
+      }
+
+      if (req.method === "DELETE" && pathname === "/api/alerts/incidents") {
+        const incidents = alertManager.clearIncidents();
+        latestSnapshot.alerts.incidents = incidents;
+        sendJson(res, 200, { incidents });
+        return;
+      }
+
+      if (req.method === "GET" || req.method === "HEAD") {
+        serveStatic(req, res, pathname);
+        return;
+      }
+
+      sendJson(res, 404, { error: "Not found" });
+    } catch (err) {
+      const code = err.statusCode || 400;
+      sendJson(res, code, { error: err.message || "Request failed" });
+    }
+  }
+
+  const server = http.createServer(handleRequest);
+
+  server.on("upgrade", (req, socket, head) => {
+    if (req.url && req.url.startsWith("/grafana/")) {
+      proxyGrafanaUpgrade(req, socket, head, grafanaUrl);
+    } else {
+      socket.destroy();
+    }
+  });
+
+  server.on("close", () => {
+    stopPolling();
+  });
+
+  return {
+    server,
+    handleRequest,
+    store,
+    refresh,
+    startPolling,
+    stopPolling,
+  };
+}
+
+// Direct entrypoint when invoked as `node server.js`
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const host = process.env.HOST || "0.0.0.0";
+  const port = Number(process.env.PORT || 8080);
+  const app = createApp();
+  app.server.listen(port, host, () => {
+    app.startPolling();
+    process.stdout.write(`PocketWatch listening on http://${host}:${port}\n`);
+  });
+
+  const shutdown = () => {
+    app.stopPolling();
+    app.server.close(() => process.exit(0));
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}

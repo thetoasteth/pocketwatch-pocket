@@ -1,0 +1,431 @@
+import fs from "node:fs";
+import path from "node:path";
+
+export const DEFAULT_ALERT_RULES = {
+  missedAttestationsEnabled: true,
+  missedAttestationsStreak: 2,
+  missedProposalEnabled: true,
+  syncCommitteeEnabled: true,
+  targetDownEnabled: true,
+  nodeSyncingEnabled: true,
+  lowPeersEnabled: true,
+  minConsensusPeers: 10,
+  minExecutionPeers: 5,
+  highDiskEnabled: true,
+  diskWarningPct: 85,
+  finalityDelayEnabled: true,
+  maxFinalityGap: 2,
+  clientUpdateEnabled: false,
+  cooldownMinutes: 30,
+};
+
+export const DEFAULT_STATE = {
+  version: 1,
+  validators: [],
+  beaconApiUrl: "",
+  rules: { ...DEFAULT_ALERT_RULES },
+  channels: {
+    webhookUrl: "",
+    ntfyUrl: "",
+    telegramBotToken: "",
+    telegramChatId: "",
+  },
+  history: {
+    // Per validator index -> array of recent epoch attestation records (newest last, max 64)
+    attestations: {},
+    // Per validator index -> array of { ts, epoch, balanceGwei, effectiveGwei } (max 240)
+    balances: {},
+    // Array of { slot, epoch, validatorIndex, status: 'proposed' | 'missed' | 'scheduled', timestamp }
+    proposals: [],
+    // Array of { slot, epoch, validatorIndex, amountGwei, address, timestamp }
+    withdrawals: [],
+  },
+  alerts: {
+    // Active keyed alerts: { [key]: { key, rule, severity, title, message, triggeredAt, lastNotifiedAt, resolvedAt } }
+    active: {},
+    // Chronological incident log (newest first, max 200)
+    incidents: [],
+  },
+};
+
+export function normalizeValidatorId(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return null;
+  const numericMatch = value.match(/^#?(\d{1,10})$/);
+  if (numericMatch) {
+    return String(Number.parseInt(numericMatch[1], 10));
+  }
+  if (/^0[xX][0-9a-fA-F]{96}$/.test(value)) {
+    return value.toLowerCase();
+  }
+  return null;
+}
+
+export function parseValidatorList(raw) {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : String(raw).split(/[\s,;]+/);
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const normalized = normalizeValidatorId(item);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+export function validateHttpUrl(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Must be a valid http:// or https:// URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Only http:// and https:// URLs are supported");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("URL must not embed credentials");
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+export function maskSecret(value) {
+  const s = String(value || "").trim();
+  if (!s) return "";
+  if (s.length <= 10) return "••••••••";
+  try {
+    const u = new URL(s);
+    const pathTail = u.pathname.length > 6 ? `${u.pathname.slice(0, 6)}••••` : "••••";
+    return `${u.protocol}//${u.host}${pathTail}`;
+  } catch {
+    return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+  }
+}
+
+export function createStore({ dataDir, env = process.env }) {
+  const filePath = path.join(dataDir, "state.json");
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  let state = load();
+
+  function load() {
+    let loaded = {};
+    try {
+      if (fs.existsSync(filePath)) {
+        loaded = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      }
+    } catch {
+      loaded = {};
+    }
+
+    const envValidators = parseValidatorList(env.VALIDATOR_INDICES || "");
+    const savedValidators = parseValidatorList(loaded.validators || []);
+    const mergedValidators = savedValidators.length > 0 ? savedValidators : envValidators;
+
+    const merged = {
+      version: 1,
+      validators: mergedValidators,
+      beaconApiUrl: typeof loaded.beaconApiUrl === "string" ? loaded.beaconApiUrl : "",
+      rules: { ...DEFAULT_ALERT_RULES, ...(loaded.rules || {}) },
+      channels: {
+        webhookUrl: loaded.channels?.webhookUrl || "",
+        ntfyUrl: loaded.channels?.ntfyUrl || "",
+        telegramBotToken: loaded.channels?.telegramBotToken || "",
+        telegramChatId: loaded.channels?.telegramChatId || "",
+      },
+      history: {
+        attestations: loaded.history?.attestations || {},
+        balances: loaded.history?.balances || {},
+        proposals: Array.isArray(loaded.history?.proposals) ? loaded.history.proposals : [],
+        withdrawals: Array.isArray(loaded.history?.withdrawals) ? loaded.history.withdrawals : [],
+      },
+      alerts: {
+        active: loaded.alerts?.active || {},
+        incidents: Array.isArray(loaded.alerts?.incidents) ? loaded.alerts.incidents : [],
+      },
+    };
+
+    return merged;
+  }
+
+  function save() {
+    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+    fs.renameSync(tmp, filePath);
+  }
+
+  function getState() {
+    return state;
+  }
+
+  function getEffectiveBeaconUrl() {
+    if (state.beaconApiUrl) return state.beaconApiUrl;
+    const fromEnv = String(env.BEACON_API_URL || "").trim();
+    if (!fromEnv) return "";
+    try {
+      return validateHttpUrl(fromEnv);
+    } catch {
+      return "";
+    }
+  }
+
+  function getEffectiveChannels() {
+    const envWebhook = String(env.ALERT_WEBHOOK_URL || "").trim();
+    const envTgToken = String(env.TELEGRAM_BOT_TOKEN || "").trim();
+    const envTgChat = String(env.TELEGRAM_CHAT_ID || "").trim();
+    return {
+      webhookUrl: state.channels.webhookUrl || envWebhook,
+      ntfyUrl: state.channels.ntfyUrl || "",
+      telegramBotToken: state.channels.telegramBotToken || envTgToken,
+      telegramChatId: state.channels.telegramChatId || envTgChat,
+    };
+  }
+
+  function getSafeSettingsView() {
+    const effective = getEffectiveChannels();
+    return {
+      beaconApiUrl: getEffectiveBeaconUrl(),
+      beaconApiFromEnv: Boolean(!state.beaconApiUrl && env.BEACON_API_URL),
+      validators: [...state.validators],
+      rules: { ...state.rules },
+      channels: {
+        webhookConfigured: Boolean(effective.webhookUrl),
+        webhookPreview: maskSecret(effective.webhookUrl),
+        ntfyConfigured: Boolean(effective.ntfyUrl),
+        ntfyPreview: maskSecret(effective.ntfyUrl),
+        telegramConfigured: Boolean(effective.telegramBotToken && effective.telegramChatId),
+        telegramChatId: effective.telegramChatId || "",
+      },
+    };
+  }
+
+  function updateValidators(list) {
+    state.validators = parseValidatorList(list);
+    save();
+    return state.validators;
+  }
+
+  function addValidators(rawInput) {
+    const rawItems = Array.isArray(rawInput)
+      ? rawInput.flatMap((entry) => String(entry ?? "").split(/[\s,;]+/))
+      : String(rawInput ?? "").split(/[\s,;]+/);
+    const tokens = rawItems.map((t) => t.trim()).filter(Boolean);
+
+    if (tokens.length === 0) {
+      throw new Error(
+        "Enter one or more validator indices (e.g. 482910, 482911) or 0x-prefixed 96-hex pubkeys",
+      );
+    }
+
+    const invalid = [];
+    const uniqueNormalized = [];
+    const seen = new Set();
+    for (const token of tokens) {
+      const normalized = normalizeValidatorId(token);
+      if (!normalized) {
+        invalid.push(token);
+        continue;
+      }
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        uniqueNormalized.push(normalized);
+      }
+    }
+
+    if (invalid.length > 0) {
+      const preview = invalid
+        .slice(0, 3)
+        .map((v) => `"${v.length > 24 ? `${v.slice(0, 21)}…` : v}"`)
+        .join(", ");
+      const more = invalid.length > 3 ? ` (+${invalid.length - 3} more)` : "";
+      throw new Error(
+        `Invalid validator ${invalid.length === 1 ? "ID" : "IDs"}: ${preview}${more}. Use numeric indices or 0x-prefixed 96-hex pubkeys.`,
+      );
+    }
+
+    const existing = new Set(state.validators);
+    const added = [];
+    const skipped = [];
+    for (const id of uniqueNormalized) {
+      if (existing.has(id)) {
+        skipped.push(id);
+      } else {
+        added.push(id);
+      }
+    }
+
+    if (state.validators.length + added.length > 200) {
+      throw new Error("Watchlist limit reached (max 200 validators)");
+    }
+
+    if (added.length > 0) {
+      state.validators.push(...added);
+      save();
+    }
+
+    return {
+      validators: [...state.validators],
+      added,
+      skipped,
+    };
+  }
+
+  function addValidator(idOrPubkey) {
+    return addValidators(idOrPubkey).validators;
+  }
+
+  function removeValidator(idOrPubkey) {
+    const normalized = normalizeValidatorId(idOrPubkey) || String(idOrPubkey || "").trim();
+    state.validators = state.validators.filter((v) => v !== normalized);
+    save();
+    return state.validators;
+  }
+
+  function updateSettings({ beaconApiUrl, rules, channels } = {}) {
+    if (beaconApiUrl !== undefined) {
+      state.beaconApiUrl = beaconApiUrl === "" ? "" : validateHttpUrl(beaconApiUrl);
+    }
+    if (rules && typeof rules === "object") {
+      const next = { ...state.rules };
+      const boolKeys = [
+        "missedAttestationsEnabled",
+        "missedProposalEnabled",
+        "syncCommitteeEnabled",
+        "targetDownEnabled",
+        "nodeSyncingEnabled",
+        "lowPeersEnabled",
+        "highDiskEnabled",
+        "finalityDelayEnabled",
+        "clientUpdateEnabled",
+      ];
+      for (const k of boolKeys) {
+        if (typeof rules[k] === "boolean") next[k] = rules[k];
+      }
+      const numBounds = {
+        missedAttestationsStreak: [1, 32],
+        minConsensusPeers: [1, 200],
+        minExecutionPeers: [1, 200],
+        diskWarningPct: [50, 99],
+        maxFinalityGap: [1, 32],
+        cooldownMinutes: [1, 1440],
+      };
+      for (const [k, [min, max]] of Object.entries(numBounds)) {
+        if (rules[k] !== undefined) {
+          const n = Number(rules[k]);
+          if (!Number.isFinite(n) || n < min || n > max) {
+            throw new Error(`${k} must be between ${min} and ${max}`);
+          }
+          next[k] = Math.round(n);
+        }
+      }
+      state.rules = next;
+    }
+    if (channels && typeof channels === "object") {
+      if (channels.webhookUrl !== undefined) {
+        state.channels.webhookUrl =
+          channels.webhookUrl === "" ? "" : validateHttpUrl(channels.webhookUrl);
+      }
+      if (channels.ntfyUrl !== undefined) {
+        state.channels.ntfyUrl = channels.ntfyUrl === "" ? "" : validateHttpUrl(channels.ntfyUrl);
+      }
+      if (channels.telegramBotToken !== undefined) {
+        const tok = String(channels.telegramBotToken).trim();
+        if (tok && !/^\d+:[A-Za-z0-9_-]{20,}$/.test(tok)) {
+          throw new Error("Invalid Telegram bot token format");
+        }
+        state.channels.telegramBotToken = tok;
+      }
+      if (channels.telegramChatId !== undefined) {
+        const chatId = String(channels.telegramChatId).trim();
+        if (chatId && !/^-?[A-Za-z0-9_@]+$/.test(chatId)) {
+          throw new Error("Invalid Telegram chat ID");
+        }
+        state.channels.telegramChatId = chatId;
+      }
+    }
+    save();
+    return getSafeSettingsView();
+  }
+
+  function recordAttestationEpoch(validatorIndex, record) {
+    const key = String(validatorIndex);
+    const list = state.history.attestations[key] || [];
+    const existingIdx = list.findIndex((r) => r.epoch === record.epoch);
+    if (existingIdx >= 0) {
+      list[existingIdx] = record;
+    } else {
+      list.push(record);
+      list.sort((a, b) => a.epoch - b.epoch);
+      if (list.length > 64) {
+        list.splice(0, list.length - 64);
+      }
+    }
+    state.history.attestations[key] = list;
+  }
+
+  function recordBalanceSnapshot(validatorIndex, snapshot) {
+    const key = String(validatorIndex);
+    const list = state.history.balances[key] || [];
+    const last = list[list.length - 1];
+    // Keep at most one point per epoch (or 6 minutes)
+    if (last && last.epoch === snapshot.epoch) {
+      list[list.length - 1] = snapshot;
+    } else {
+      list.push(snapshot);
+      if (list.length > 240) {
+        list.splice(0, list.length - 240);
+      }
+    }
+    state.history.balances[key] = list;
+  }
+
+  function recordProposal(proposal) {
+    const idx = state.history.proposals.findIndex(
+      (p) => p.slot === proposal.slot && String(p.validatorIndex) === String(proposal.validatorIndex),
+    );
+    if (idx >= 0) {
+      state.history.proposals[idx] = { ...state.history.proposals[idx], ...proposal };
+    } else {
+      state.history.proposals.unshift(proposal);
+      if (state.history.proposals.length > 100) {
+        state.history.proposals.length = 100;
+      }
+    }
+  }
+
+  function recordWithdrawal(withdrawal) {
+    const exists = state.history.withdrawals.some(
+      (w) =>
+        w.slot === withdrawal.slot &&
+        String(w.validatorIndex) === String(withdrawal.validatorIndex),
+    );
+    if (!exists) {
+      state.history.withdrawals.unshift(withdrawal);
+      if (state.history.withdrawals.length > 100) {
+        state.history.withdrawals.length = 100;
+      }
+    }
+  }
+
+  return {
+    getState,
+    save,
+    getEffectiveBeaconUrl,
+    getEffectiveChannels,
+    getSafeSettingsView,
+    updateValidators,
+    addValidator,
+    addValidators,
+    removeValidator,
+    updateSettings,
+    recordAttestationEpoch,
+    recordBalanceSnapshot,
+    recordProposal,
+    recordWithdrawal,
+  };
+}

@@ -1,0 +1,914 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Readable, Writable } from "node:stream";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { createStore, normalizeValidatorId, maskSecret } from "../app/lib/store.js";
+import {
+  classifyWithdrawalPrefix,
+  extractWithdrawalAddress,
+  computeEffectiveness,
+  createBeaconClient,
+} from "../app/lib/beacon.js";
+import { evaluateAlertConditions, createAlertManager } from "../app/lib/alerts.js";
+import { createPrometheusClient } from "../app/lib/prometheus.js";
+import { parseClientVersion, compareSemver, createReleaseChecker } from "../app/lib/releases.js";
+import { createApp } from "../app/server.js";
+import { createFormDraftStore, isEditableControl } from "../app/public/form-state.js";
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pocketwatch-app-"));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => fs.rmSync(dir, { recursive: true, force: true }));
+}
+
+test("store normalizes validator IDs, validates inputs, and masks channel secrets", async () => {
+  await withTempDir((dir) => {
+    assert.equal(normalizeValidatorId("00482910"), "482910");
+    assert.equal(normalizeValidatorId("not-a-validator"), null);
+    const pubkey = "0x" + "ab".repeat(48);
+    assert.equal(normalizeValidatorId(pubkey.toUpperCase()), pubkey);
+
+    const store = createStore({
+      dataDir: dir,
+      env: { VALIDATOR_INDICES: "100, 200, invalid, 100" },
+    });
+    assert.deepEqual(store.getState().validators, ["100", "200"]);
+
+    store.addValidator("300");
+    assert.deepEqual(store.getState().validators, ["100", "200", "300"]);
+    store.removeValidator("200");
+    assert.deepEqual(store.getState().validators, ["100", "300"]);
+
+    // Batch add: commas, spaces, semicolons, newlines, leading #, and pubkeys
+    const batch = store.addValidators(`#300, 400, 500;\n600 ${pubkey.toUpperCase()}, 400`);
+    assert.deepEqual(batch.added, ["400", "500", "600", pubkey]);
+    assert.deepEqual(batch.skipped, ["300"]);
+    assert.deepEqual(store.getState().validators, ["100", "300", "400", "500", "600", pubkey]);
+
+    // Invalid entry rejects the entire batch atomically without mutating state
+    const beforeInvalid = [...store.getState().validators];
+    assert.throws(() => store.addValidators("700, not-valid, 800"), /Invalid validator ID/);
+    assert.deepEqual(store.getState().validators, beforeInvalid);
+
+    const safe = store.updateSettings({
+      beaconApiUrl: "http://100.64.0.10:5052/",
+      rules: { diskWarningPct: 88, missedAttestationsStreak: 3 },
+      channels: {
+        webhookUrl: "https://discord.com/api/webhooks/123456/super-secret-token",
+        ntfyUrl: "https://ntfy.sh/my-private-validator-topic",
+        telegramBotToken: "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234",
+        telegramChatId: "-100123456",
+      },
+    });
+
+    assert.equal(safe.beaconApiUrl, "http://100.64.0.10:5052");
+    assert.equal(safe.rules.diskWarningPct, 88);
+    assert.equal(safe.rules.missedAttestationsStreak, 3);
+    assert.equal(safe.channels.webhookConfigured, true);
+    assert.ok(!safe.channels.webhookPreview.includes("super-secret-token"));
+    assert.equal(safe.channels.telegramConfigured, true);
+    assert.equal(safe.channels.telegramBotToken, undefined);
+    assert.ok(!maskSecret("https://ntfy.sh/supersecret").includes("supersecret"));
+
+    assert.throws(() => store.updateSettings({ beaconApiUrl: "ftp://bad.host" }));
+    assert.throws(() => store.updateSettings({ beaconApiUrl: "http://user:pass@host:5052" }));
+    assert.throws(() => store.updateSettings({ rules: { diskWarningPct: 120 } }));
+  });
+});
+
+test("Beacon client computes effectiveness, withdrawal credentials, proposals, and sync committee", async () => {
+  assert.equal(classifyWithdrawalPrefix("0x02" + "00".repeat(31)).code, "0x02");
+  assert.equal(classifyWithdrawalPrefix("0x01" + "00".repeat(31)).code, "0x01");
+  assert.equal(
+    extractWithdrawalAddress("0x01000000000000000000000071c7656ec7ab88b098defb751b7401b5f6d8976f"),
+    "0x71c7656ec7ab88b098defb751b7401b5f6d8976f",
+  );
+  assert.equal(
+    computeEffectiveness([
+      { status: "optimal", sourceHit: true, targetHit: true, headHit: true, inclusionDelay: 1 },
+      { status: "missed", sourceHit: false, targetHit: false, headHit: false, inclusionDelay: null },
+    ]),
+    50,
+  );
+
+  await withTempDir(async (dir) => {
+    const store = createStore({
+      dataDir: dir,
+      env: { BEACON_API_URL: "http://100.64.0.10:5052", VALIDATOR_INDICES: "482910" },
+    });
+
+    const mockFetch = async (url, opts = {}) => {
+      const p = new URL(url).pathname;
+      if (p === "/eth/v1/node/syncing") {
+        return { data: { head_slot: "9600100", sync_distance: "0", is_syncing: false, el_offline: false } };
+      }
+      if (p === "/eth/v1/node/version") {
+        return { data: { version: "Lighthouse/v7.0.0" } };
+      }
+      if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
+        return { data: { current_justified: { epoch: "300002" }, finalized: { epoch: "300001" } } };
+      }
+      if (p === "/eth/v1/beacon/genesis") {
+        return { data: { genesis_time: "1606824023" } };
+      }
+      if (p === "/eth/v1/beacon/states/head/validators") {
+        return {
+          data: [
+            {
+              index: "482910",
+              balance: "32050000000",
+              status: "active_ongoing",
+              validator: {
+                pubkey: "0x" + "11".repeat(48),
+                withdrawal_credentials:
+                  "0x02000000000000000000000071c7656ec7ab88b098defb751b7401b5f6d8976f",
+                effective_balance: "32000000000",
+                slashed: false,
+                activation_epoch: "100000",
+              },
+            },
+          ],
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/sync_committees") {
+        return { data: { validators: ["482910", "999999"] } };
+      }
+      if (p.startsWith("/eth/v1/validator/duties/proposer/")) {
+        return { data: [{ slot: "9600099", validator_index: "482910" }] };
+      }
+      if (p === "/eth/v2/beacon/blocks/9600099") {
+        return {
+          data: {
+            message: {
+              body: {
+                execution_payload: {
+                  withdrawals: [
+                    {
+                      validator_index: "482910",
+                      amount: "15000000",
+                      address: "0x71c7656ec7ab88b098defb751b7401b5f6d8976f",
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        };
+      }
+      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
+        return {
+          data: {
+            total_rewards: [{ validator_index: "482910", source: "4000", target: "7000", head: "4200" }],
+          },
+        };
+      }
+      throw new Error(`Unexpected mock URL ${p}`);
+    };
+
+    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const snap = await client.collectSnapshot();
+
+    assert.equal(snap.connected, true);
+    assert.equal(snap.node.version, "Lighthouse/v7.0.0");
+    assert.equal(snap.finality.gap, 1);
+    assert.equal(snap.validators.length, 1);
+
+    const v = snap.validators[0];
+    assert.equal(v.index, "482910");
+    assert.equal(v.inSyncCommittee, true);
+    assert.equal(v.withdrawalType.code, "0x02");
+    assert.equal(v.effectivenessPct, 100);
+    assert.equal(snap.proposals[0].status, "proposed");
+    assert.equal(snap.withdrawals.length, 1);
+    assert.equal(snap.withdrawals[0].amountGwei, 15000000);
+  });
+});
+
+test("Beacon client observes automatic withdrawal sweeps when watched validator balance drops", async () => {
+  await withTempDir(async (dir) => {
+    const store = createStore({
+      dataDir: dir,
+      env: { BEACON_API_URL: "http://100.64.0.10:5052", VALIDATOR_INDICES: "482910" },
+    });
+
+    let pollCount = 0;
+    const mockFetch = async (url, opts = {}) => {
+      const p = new URL(url).pathname;
+      if (p === "/eth/v1/node/syncing") {
+        const slot = pollCount === 1 ? "9600100" : "9600102";
+        return { data: { head_slot: slot, sync_distance: "0", is_syncing: false, el_offline: false } };
+      }
+      if (p === "/eth/v1/node/version") return { data: { version: "Lighthouse/v7.0.0" } };
+      if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
+        return { data: { current_justified: { epoch: "300002" }, finalized: { epoch: "300001" } } };
+      }
+      if (p === "/eth/v1/beacon/genesis") return { data: { genesis_time: "1606824023" } };
+      if (p === "/eth/v1/beacon/states/head/validators") {
+        const balance = pollCount === 1 ? "32018500000" : "32000000000";
+        return {
+          data: [
+            {
+              index: "482910",
+              balance,
+              status: "active_ongoing",
+              validator: {
+                pubkey: "0x" + "11".repeat(48),
+                withdrawal_credentials:
+                  "0x01000000000000000000000071c7656ec7ab88b098defb751b7401b5f6d8976f",
+                effective_balance: "32000000000",
+                slashed: false,
+                activation_epoch: "100000",
+              },
+            },
+          ],
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
+      if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
+      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
+        return { data: { total_rewards: [] } };
+      }
+      if (p === "/eth/v2/beacon/blocks/9600101") {
+        return {
+          data: {
+            message: {
+              body: {
+                execution_payload: {
+                  withdrawals: [
+                    {
+                      validator_index: "482910",
+                      amount: "18500000",
+                      address: "0x71c7656ec7ab88b098defb751b7401b5f6d8976f",
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        };
+      }
+      if (p === "/eth/v2/beacon/blocks/9600102") {
+        return { data: { message: { body: { execution_payload: { withdrawals: [] } } } } };
+      }
+      throw new Error(`Unexpected mock URL ${p}`);
+    };
+
+    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    pollCount = 1;
+    const snap1 = await client.collectSnapshot();
+    assert.equal(snap1.withdrawals.length, 0);
+
+    pollCount = 2;
+    const snap2 = await client.collectSnapshot();
+    assert.equal(snap2.withdrawals.length, 1);
+    assert.equal(snap2.withdrawals[0].slot, 9600101);
+    assert.equal(snap2.withdrawals[0].amountGwei, 18500000);
+  });
+});
+
+test("alert manager triggers, dispatches to channels, respects cooldowns, and auto-resolves", async () => {
+  await withTempDir(async (dir) => {
+    const store = createStore({ dataDir: dir });
+    store.updateSettings({
+      channels: {
+        webhookUrl: "https://discord.com/api/webhooks/1/secret",
+        ntfyUrl: "https://ntfy.sh/pw-test",
+      },
+    });
+
+    const sent = [];
+    const mockFetch = async (url, opts) => {
+      sent.push({ url, opts });
+      return { ok: true, status: 200 };
+    };
+
+    const manager = createAlertManager({ store, nodeLabel: "nuc-01", fetchImpl: mockFetch });
+
+    const unhealthyBeacon = {
+      connected: true,
+      node: { isSyncing: false, syncDistance: 0, elOffline: false, currentEpoch: 300000 },
+      finality: { justifiedEpoch: 300000, finalizedEpoch: 299996, gap: 4, healthy: false },
+      syncCommittee: { watchedInCommittee: ["482910"] },
+      validators: [{ index: "482910", consecutiveMisses: 3 }],
+      proposals: [],
+    };
+    const unhealthyProm = {
+      connected: true,
+      targets: [{ job: "execution", instance: "100.64.0.10:6060", health: "down", lastError: "refused" }],
+      consensus: { peers: 4 },
+      execution: { peers: 20 },
+      host: { diskMaxPct: 91.2 },
+    };
+
+    const findings = evaluateAlertConditions({
+      rules: store.getState().rules,
+      beacon: unhealthyBeacon,
+      prometheus: unhealthyProm,
+    });
+    assert.ok(findings.some((f) => f.rule === "missed_attestations"));
+    assert.ok(findings.some((f) => f.rule === "sync_committee"));
+    assert.ok(findings.some((f) => f.rule === "finality_delay"));
+    assert.ok(findings.some((f) => f.rule === "target_down"));
+    assert.ok(findings.some((f) => f.rule === "low_peers"));
+    assert.ok(findings.some((f) => f.rule === "high_disk"));
+
+    const res1 = await manager.evaluateAndNotify({
+      beacon: unhealthyBeacon,
+      prometheus: unhealthyProm,
+    });
+    assert.equal(res1.active.length, findings.length);
+    assert.equal(sent.length, findings.length * 2); // discord + ntfy
+
+    // Immediate second poll must NOT resend due to cooldown
+    const countBefore = sent.length;
+    await manager.evaluateAndNotify({ beacon: unhealthyBeacon, prometheus: unhealthyProm });
+    assert.equal(sent.length, countBefore);
+
+    // Clearing conditions resolves active alerts
+    const res2 = await manager.evaluateAndNotify({
+      beacon: {
+        connected: true,
+        node: { isSyncing: false, syncDistance: 0, elOffline: false, currentEpoch: 300000 },
+        finality: { justifiedEpoch: 300000, finalizedEpoch: 299999, gap: 1, healthy: true },
+        syncCommittee: { watchedInCommittee: [] },
+        validators: [{ index: "482910", consecutiveMisses: 0 }],
+        proposals: [],
+      },
+      prometheus: {
+        connected: true,
+        targets: [{ job: "execution", instance: "100.64.0.10:6060", health: "up", lastError: "" }],
+        consensus: { peers: 60 },
+        execution: { peers: 30 },
+        host: { diskMaxPct: 60 },
+      },
+    });
+    assert.equal(res2.active.length, 0);
+    assert.ok(res2.incidents.some((i) => i.status === "resolved"));
+
+    // Test alert delivery
+    const deliveries = await manager.sendTestAlert();
+    assert.equal(deliveries.length, 2);
+    assert.ok(deliveries.every((d) => d.ok));
+  });
+});
+
+function invokeApp(app, { method = "GET", url = "/", headers = {}, body = null } = {}) {
+  return new Promise((resolve) => {
+    const rawBody = body === null ? Buffer.alloc(0) : Buffer.from(body, "utf8");
+    const req = Readable.from(rawBody.length ? [rawBody] : []);
+    req.method = method;
+    req.url = url;
+    req.headers = { host: "localhost:8080", ...headers };
+    req.socket = { remoteAddress: "127.0.0.1" };
+
+    let statusCode = 200;
+    let resHeaders = {};
+    const chunks = [];
+    const res = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(Buffer.from(chunk));
+        cb();
+      },
+    });
+    res.headersSent = false;
+    res.writeHead = (code, hdrs = {}) => {
+      statusCode = code;
+      resHeaders = Object.fromEntries(
+        Object.entries(hdrs).map(([k, v]) => [k.toLowerCase(), v]),
+      );
+      res.headersSent = true;
+      return res;
+    };
+    res.on("finish", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      resolve({
+        status: statusCode,
+        headers: resHeaders,
+        text,
+        json: () => JSON.parse(text),
+      });
+    });
+
+    app.handleRequest(req, res);
+  });
+}
+
+test("HTTP server serves UI, API, CSRF protections, and Grafana subpath proxy", async () => {
+  await withTempDir(async (dir) => {
+    const proxiedCalls = [];
+    const mockHttpRequest = (opts, cb) => {
+      proxiedCalls.push(opts);
+      const upstreamReq = new Writable({
+        write(_chunk, _enc, done) {
+          done();
+        },
+      });
+      upstreamReq.on("finish", () => {
+        const upstreamRes = Readable.from([
+          JSON.stringify({ database: "ok", proxiedPath: opts.path }),
+        ]);
+        upstreamRes.statusCode = 200;
+        upstreamRes.headers = { "content-type": "application/json" };
+        cb(upstreamRes);
+      });
+      return upstreamReq;
+    };
+
+    const app = createApp({
+      dataDir: dir,
+      prometheusUrl: "http://prometheus:9090",
+      grafanaUrl: "http://grafana:3000",
+      pollIntervalMs: 0,
+      httpRequestImpl: mockHttpRequest,
+    });
+
+    const health = await invokeApp(app, { url: "/health" });
+    assert.equal(health.status, 200);
+    assert.equal(health.json().ok, true);
+
+    const html = await invokeApp(app, { url: "/" });
+    assert.equal(html.status, 200);
+    assert.match(html.text, /PocketWatch/);
+    assert.match(html.text, /favicon\.svg/);
+
+    const formStateJs = await invokeApp(app, { url: "/form-state.js" });
+    assert.equal(formStateJs.status, 200);
+    assert.match(formStateJs.headers["content-type"], /javascript/);
+    assert.equal(formStateJs.headers["cache-control"], "no-cache");
+    assert.match(formStateJs.text, /createFormDraftStore/);
+
+    const css = await invokeApp(app, { url: "/styles.css?v=2" });
+    assert.equal(css.status, 200);
+    assert.equal(css.headers["cache-control"], "no-cache");
+
+    const sample = await invokeApp(app, { url: "/api/snapshot?sample=1" });
+    assert.equal(sample.status, 200);
+    assert.equal(sample.json().sample, true);
+    assert.equal(sample.json().beacon.validators.length, 3);
+
+    // Cross-origin POST rejected
+    const csrfRes = await invokeApp(app, {
+      method: "POST",
+      url: "/api/validators",
+      headers: { "content-type": "application/json", origin: "https://evil.example" },
+      body: JSON.stringify({ validator: "482910" }),
+    });
+    assert.equal(csrfRes.status, 403);
+
+    // Valid POST (single + batch) + DELETE validator
+    const addRes = await invokeApp(app, {
+      method: "POST",
+      url: "/api/validators",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ validator: "482910" }),
+    });
+    assert.equal(addRes.status, 200);
+    assert.deepEqual(addRes.json().validators, ["482910"]);
+    assert.deepEqual(addRes.json().added, ["482910"]);
+
+    const batchRes = await invokeApp(app, {
+      method: "POST",
+      url: "/api/validators",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ validators: "482910, 840144, 922605, 982958" }),
+    });
+    assert.equal(batchRes.status, 200);
+    assert.deepEqual(batchRes.json().validators, ["482910", "840144", "922605", "982958"]);
+    assert.deepEqual(batchRes.json().added, ["840144", "922605", "982958"]);
+    assert.deepEqual(batchRes.json().skipped, ["482910"]);
+
+    const delRes = await invokeApp(app, {
+      method: "DELETE",
+      url: "/api/validators/482910",
+    });
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(delRes.json().validators, ["840144", "922605", "982958"]);
+
+    // Grafana subpath redirect & proxy
+    const redir = await invokeApp(app, { url: "/grafana" });
+    assert.equal(redir.status, 302);
+    assert.equal(redir.headers.location, "/grafana/");
+
+    const proxied = await invokeApp(app, { url: "/grafana/api/health" });
+    assert.equal(proxied.status, 200);
+    assert.equal(proxied.json().database, "ok");
+    assert.equal(proxied.json().proxiedPath, "/grafana/api/health");
+    assert.equal(proxiedCalls.length, 1);
+    assert.equal(proxiedCalls[0].hostname, "grafana");
+    assert.equal(Number(proxiedCalls[0].port), 3000);
+  });
+});
+
+function createMockForm(id, fieldDefs) {
+  const fields = fieldDefs.map((def) => {
+    const field = {
+      tagName: "INPUT",
+      id: def.id || "",
+      name: def.name || "",
+      type: def.type || "text",
+      value: def.value ?? "",
+      defaultValue: def.defaultValue ?? def.value ?? "",
+      checked: Boolean(def.checked),
+      defaultChecked: Boolean(def.defaultChecked ?? def.checked),
+      closest(sel) {
+        return sel === "form[id]" ? form : null;
+      },
+    };
+    return field;
+  });
+
+  const form = {
+    id,
+    fields,
+    contains(el) {
+      return fields.includes(el);
+    },
+    querySelectorAll() {
+      return fields;
+    },
+  };
+  return form;
+}
+
+test("form draft store preserves unsaved textfield edits across refreshes and view switches", () => {
+  const store = createFormDraftStore();
+
+  // 1. Setup form: typing into Beacon URL protects it from background snapshot syncs
+  const setupForm = createMockForm("form-beacon-url", [
+    { id: "input-beacon-url", type: "url", value: "http://old:5052" },
+  ]);
+  const beaconInput = setupForm.fields[0];
+
+  assert.equal(isEditableControl(beaconInput), true);
+  assert.equal(isEditableControl({ tagName: "BUTTON" }), false);
+
+  // While focused (even before typing), background sync must not overwrite the field
+  assert.equal(
+    store.syncFormValues(setupForm, { "input-beacon-url": "http://server:5052" }, { activeElement: beaconInput }),
+    false,
+  );
+  assert.equal(beaconInput.value, "http://old:5052");
+
+  // User types a new URL and blurs away (e.g. switches windows to copy port)
+  beaconInput.value = "http://100.64.0.10:5052";
+  store.recordField(beaconInput);
+  assert.equal(store.hasDraft("form-beacon-url"), true);
+
+  // Background poll while unfocused still must NOT overwrite the unsaved draft
+  assert.equal(
+    store.syncFormValues(setupForm, { "input-beacon-url": "http://old:5052" }, { activeElement: null }),
+    false,
+  );
+  assert.equal(beaconInput.value, "http://100.64.0.10:5052");
+
+  // Switching away and remounting the view restores the unsaved draft
+  const remountedSetup = createMockForm("form-beacon-url", [
+    { id: "input-beacon-url", type: "url", value: "http://old:5052" },
+  ]);
+  store.restoreWithin({
+    querySelectorAll(sel) {
+      return sel === "form[id]" ? [remountedSetup] : [];
+    },
+  });
+  assert.equal(remountedSetup.fields[0].value, "http://100.64.0.10:5052");
+
+  // Clearing a pre-filled field to empty string is preserved as a draft
+  remountedSetup.fields[0].value = "";
+  store.recordField(remountedSetup.fields[0]);
+  assert.equal(store.hasDraft("form-beacon-url"), true);
+  assert.equal(
+    store.syncFormValues(remountedSetup, { "input-beacon-url": "http://old:5052" }),
+    false,
+  );
+  assert.equal(remountedSetup.fields[0].value, "");
+
+  // After save clears the draft, future syncs update the field and its baseline
+  store.clearForm("form-beacon-url");
+  assert.equal(store.hasDraft("form-beacon-url"), false);
+  assert.equal(
+    store.syncFormValues(remountedSetup, { "input-beacon-url": "http://100.64.0.10:5052" }),
+    true,
+  );
+  assert.equal(remountedSetup.fields[0].value, "http://100.64.0.10:5052");
+  assert.equal(remountedSetup.fields[0].defaultValue, "http://100.64.0.10:5052");
+
+  // 2. Channels form: write-only secrets are never wiped by syncFormValues
+  const channelsForm = createMockForm("form-channels", [
+    { name: "webhookUrl", type: "url", value: "" },
+    { name: "ntfyUrl", type: "url", value: "" },
+    { name: "telegramBotToken", type: "password", value: "" },
+    { name: "telegramChatId", type: "text", value: "-1001" },
+  ]);
+  channelsForm.fields[0].value = "https://discord.com/api/webhooks/123/abc";
+  store.recordField(channelsForm.fields[0]);
+  assert.equal(
+    store.syncFormValues(
+      channelsForm,
+      { telegramChatId: "-1002", webhookUrl: "" },
+      { skipKeys: ["webhookUrl", "ntfyUrl", "telegramBotToken"] },
+    ),
+    false,
+  );
+  assert.equal(channelsForm.fields[0].value, "https://discord.com/api/webhooks/123/abc");
+
+  // Even without a recorded draft, skipped secret keys remain untouched
+  store.clearForm("form-channels");
+  assert.equal(
+    store.syncFormValues(
+      channelsForm,
+      { telegramChatId: "-1002", webhookUrl: "" },
+      { skipKeys: ["webhookUrl", "ntfyUrl", "telegramBotToken"] },
+    ),
+    true,
+  );
+  assert.equal(channelsForm.fields[0].value, "https://discord.com/api/webhooks/123/abc");
+  assert.equal(channelsForm.fields[3].value, "-1002");
+
+  // 3. Rules form: checkboxes and number inputs restore properly and reset when reverted to baseline
+  const rulesForm = createMockForm("form-rules", [
+    { name: "highDiskEnabled", type: "checkbox", checked: true },
+    { name: "diskWarningPct", type: "number", value: "85" },
+  ]);
+  rulesForm.fields[0].checked = false;
+  rulesForm.fields[1].value = "92";
+  store.recordField(rulesForm.fields[0]);
+  store.recordField(rulesForm.fields[1]);
+  assert.equal(store.hasDraft("form-rules"), true);
+
+  const remountedRules = createMockForm("form-rules", [
+    { name: "highDiskEnabled", type: "checkbox", checked: true },
+    { name: "diskWarningPct", type: "number", value: "85" },
+  ]);
+  store.restoreWithin({
+    querySelectorAll(sel) {
+      return sel === "form[id]" ? [remountedRules] : [];
+    },
+  });
+  assert.equal(remountedRules.fields[0].checked, false);
+  assert.equal(remountedRules.fields[1].value, "92");
+
+  // Reverting edits back to defaults clears the draft automatically
+  remountedRules.fields[0].checked = true;
+  remountedRules.fields[1].value = "85";
+  store.recordField(remountedRules.fields[0]);
+  store.recordField(remountedRules.fields[1]);
+  assert.equal(store.hasDraft("form-rules"), false);
+});
+
+test("Prometheus client collects extended execution, consensus, sidecar, and host metrics", async () => {
+  const scalarResp = (val) => ({
+    status: "success",
+    data: { result: [{ metric: {}, value: [1700000000, String(val)] }] },
+  });
+
+  const mockFetch = async (url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/api/v1/targets") {
+      return {
+        status: "success",
+        data: {
+          activeTargets: [
+            { labels: { job: "execution", instance: "10.0.0.1:6060" }, health: "up", lastScrapeDuration: 0.02 },
+            { labels: { job: "node_exporter", instance: "10.0.0.1:9100" }, health: "up", lastScrapeDuration: 0.01 },
+          ],
+        },
+      };
+    }
+    if (parsed.pathname === "/api/v1/query_range") {
+      return {
+        status: "success",
+        data: { result: [{ values: [[1700000000, "25"], [1700000180, "30"]] }] },
+      };
+    }
+
+    const q = parsed.searchParams.get("query") || "";
+    if (q === 'max(up{job="execution"})') return scalarResp(1);
+    if (q.includes("rate(chain_head_block")) return scalarResp(5.0);
+    if (q.includes("txpool_queued")) return scalarResp(38);
+    if (q.includes("engine_newpayload_execution_time")) return scalarResp(0.142);
+    if (q === 'max(up{job="consensus"})') return scalarResp(1);
+    if (q.includes("slotclock_present_slot")) return scalarResp(0);
+    if (q.includes('process_resident_memory_bytes{job="consensus"}')) return scalarResp(5e9);
+    if (q === 'max(up{job="validator"})') return scalarResp(1);
+    if (q.includes('process_resident_memory_bytes{job="validator"}')) return scalarResp(2e8);
+    if (q.includes("vc_validators_active_count")) return scalarResp(12);
+    if (q === 'max(up{job="mev_boost"})') return scalarResp(1);
+    if (q.includes('process_resident_memory_bytes{job="mev_boost"}')) return scalarResp(4e7);
+    if (q.includes('mode="iowait"')) return scalarResp(2.3);
+    if (q.startsWith("count(node_cpu_seconds_total")) return scalarResp(8);
+    if (q === 'max(node_load1{job="node_exporter"})') return scalarResp(1.5);
+    if (q === 'max(node_load5{job="node_exporter"})') return scalarResp(1.3);
+    if (q === 'max(node_load15{job="node_exporter"})') return scalarResp(1.1);
+    if (q === 'max(node_memory_MemTotal_bytes{job="node_exporter"})') return scalarResp(32 * 1024 ** 3);
+    if (q === 'max(node_memory_MemAvailable_bytes{job="node_exporter"})') return scalarResp(12 * 1024 ** 3);
+    if (q === 'max(node_memory_SwapTotal_bytes{job="node_exporter"})') return scalarResp(4 * 1024 ** 3);
+    if (q === 'max(node_memory_SwapFree_bytes{job="node_exporter"})') return scalarResp(3.5 * 1024 ** 3);
+    if (q.includes("node_disk_reads_completed_total")) return scalarResp(310);
+    if (q.includes("node_disk_writes_completed_total")) return scalarResp(950);
+    if (q.includes("node_disk_read_bytes_total")) return scalarResp(15 * 1024 ** 2);
+    if (q.includes("node_disk_written_bytes_total")) return scalarResp(42 * 1024 ** 2);
+    if (q === 'max(node_timex_sync_status{job="node_exporter"})') return scalarResp(1);
+    if (q === 'max(node_timex_offset_seconds{job="node_exporter"})') return scalarResp(0.0012);
+    if (q === 'node_hwmon_temp_celsius{job="node_exporter"}') {
+      return {
+        status: "success",
+        data: {
+          result: [
+            { metric: { chip: "thermal_thermal_zone0", sensor: "temp1" }, value: [1700000000, "89.0"] },
+            { metric: { chip: "platform_coretemp_0", sensor: "temp1" }, value: [1700000000, "61.5"] },
+            { metric: { chip: "platform_coretemp_0", sensor: "temp2" }, value: [1700000000, "74.0"] },
+            { metric: { chip: "pci_nvme0", sensor: "temp1" }, value: [1700000000, "45.0"] },
+            { metric: { chip: "pci_nvme0", sensor: "temp2" }, value: [1700000000, "62.0"] },
+          ],
+        },
+      };
+    }
+    if (q.includes("node_network_receive_bytes_total")) return scalarResp(20e6);
+    if (q.includes("node_network_transmit_bytes_total")) return scalarResp(12e6);
+    if (q.startsWith("100 - ((node_filesystem_avail_bytes")) {
+      return {
+        status: "success",
+        data: {
+          result: [
+            { metric: { mountpoint: "/var/snap/firefox/common/host-hunspell", device: "/dev/nvme0n1p2" }, value: [1700000000, "70.0"] },
+            { metric: { mountpoint: "/", device: "/dev/nvme0n1p2" }, value: [1700000000, "70.0"] },
+          ],
+        },
+      };
+    }
+    if (q.startsWith("node_filesystem_size_bytes")) {
+      return {
+        status: "success",
+        data: {
+          result: [
+            { metric: { mountpoint: "/", device: "/dev/nvme0n1p2" }, value: [1700000000, String(2 * 1024 ** 4)] },
+          ],
+        },
+      };
+    }
+    if (q.startsWith("node_filesystem_avail_bytes")) {
+      return {
+        status: "success",
+        data: {
+          result: [
+            { metric: { mountpoint: "/", device: "/dev/nvme0n1p2" }, value: [1700000000, String(600 * 1024 ** 3)] },
+          ],
+        },
+      };
+    }
+    if (q.startsWith("deriv(node_filesystem_avail_bytes")) {
+      // -6 GiB / day in bytes/sec
+      const rateBps = -(6 * 1024 ** 3) / 86400;
+      return {
+        status: "success",
+        data: {
+          result: [
+            { metric: { mountpoint: "/", device: "/dev/nvme0n1p2" }, value: [1700000000, String(rateBps)] },
+          ],
+        },
+      };
+    }
+    return { status: "success", data: { result: [] } };
+  };
+
+  const client = createPrometheusClient({ baseUrl: "http://prometheus:9090", fetchImpl: mockFetch });
+  const snap = await client.collectSnapshot();
+
+  assert.equal(snap.connected, true);
+  assert.equal(snap.execution.up, true);
+  assert.equal(snap.execution.blocksPerMin, 5.0);
+  assert.equal(snap.execution.txPoolQueued, 38);
+  assert.equal(snap.execution.blockExecSec, 0.142);
+
+  assert.equal(snap.consensus.up, true);
+  assert.equal(snap.consensus.slotLag, 0);
+  assert.equal(snap.consensus.memoryBytes, 5e9);
+  assert.equal(snap.validatorClient.up, true);
+  assert.equal(snap.validatorClient.activeValidators, 12);
+  assert.equal(snap.mevBoost.up, true);
+  assert.equal(snap.mevBoost.memoryBytes, 4e7);
+
+  assert.equal(snap.host.cpuIowaitPct, 2.3);
+  assert.equal(snap.host.cpuCores, 8);
+  assert.equal(snap.host.load1, 1.5);
+  assert.equal(snap.host.ramUsedBytes, 20 * 1024 ** 3);
+  assert.equal(snap.host.swapUsedBytes, 0.5 * 1024 ** 3);
+  assert.equal(snap.host.clockSynced, true);
+  assert.equal(snap.host.clockOffsetSec, 0.0012);
+  assert.equal(snap.host.tempMaxC, 61.5);
+  assert.deepEqual(snap.host.temps, [
+    { label: "CPU", celsius: 61.5 },
+    { label: "NVMe", celsius: 45 },
+  ]);
+  assert.equal(snap.host.diskReadIops, 310);
+  assert.equal(snap.host.diskWriteIops, 950);
+  assert.equal(snap.host.projectedMonthlyBytes, ((20e6 + 12e6) / 8) * 86400 * 30);
+  assert.equal(snap.host.filesystems.length, 1);
+  assert.equal(snap.host.filesystems[0].mountpoint, "/");
+  assert.equal(snap.host.filesystems[0].availBytes, 600 * 1024 ** 3);
+  assert.equal(snap.host.filesystems[0].daysUntilFull, 100);
+});
+
+test("release checker parses client versions, caches GitHub lookups, and feeds client update alerts", async () => {
+  assert.equal(compareSemver("v7.3.1", "v7.3.2"), -1);
+  assert.equal(compareSemver("v7.3.1", "v7.3.1"), 0);
+  assert.equal(compareSemver("v7.4.0", "v7.3.9"), 1);
+
+  const parsedPrysm = parseClientVersion("Prysm/v7.3.1-96d418c (linux amd64)");
+  assert.equal(parsedPrysm.clientId, "prysm");
+  assert.equal(parsedPrysm.repo, "OffchainLabs/prysm");
+  assert.equal(parsedPrysm.currentVersion, "v7.3.1");
+
+  const parsedReth = parseClientVersion("1.3.4", "reth");
+  assert.equal(parsedReth.clientId, "reth");
+  assert.equal(parsedReth.repo, "paradigmxyz/reth");
+  assert.equal(parsedReth.currentVersion, "v1.3.4");
+
+  await withTempDir(async (dir) => {
+    let fetchCount = 0;
+    const mockFetchRelease = async (repo) => {
+      fetchCount += 1;
+      if (repo === "OffchainLabs/prysm") {
+        return {
+          latestVersion: "v7.4.0",
+          tagName: "v7.4.0",
+          releaseUrl: "https://github.com/OffchainLabs/prysm/releases/tag/v7.4.0",
+          publishedAt: "2026-12-01T00:00:00Z",
+        };
+      }
+      if (repo === "paradigmxyz/reth") {
+        return {
+          latestVersion: "v1.3.4",
+          tagName: "v1.3.4",
+          releaseUrl: "https://github.com/paradigmxyz/reth/releases/tag/v1.3.4",
+          publishedAt: "2026-11-20T00:00:00Z",
+        };
+      }
+      return null;
+    };
+
+    const checker = createReleaseChecker({ dataDir: dir, fetchReleaseImpl: mockFetchRelease });
+    const first = await checker.checkStack({
+      consensusVersion: "Prysm/v7.3.1-96d418c (linux amd64)",
+      executionVersion: "1.3.4",
+      executionHint: "reth",
+    });
+    assert.equal(fetchCount, 2);
+    assert.equal(first.consensus.updateAvailable, true);
+    assert.equal(first.consensus.latestVersion, "v7.4.0");
+    assert.equal(first.execution.updateAvailable, false);
+
+    // Second check hits in-memory/disk cache without re-fetching
+    const second = await checker.checkStack({
+      consensusVersion: "Prysm/v7.3.1-96d418c (linux amd64)",
+      executionVersion: "1.3.4",
+      executionHint: "reth",
+    });
+    assert.equal(fetchCount, 2);
+    assert.equal(second.consensus.updateAvailable, true);
+
+    // Fresh checker instance reloads persisted cache from DATA_DIR
+    const reloaded = createReleaseChecker({ dataDir: dir, fetchReleaseImpl: mockFetchRelease });
+    const third = await reloaded.checkStack({
+      consensusVersion: "Prysm/v7.3.1-96d418c (linux amd64)",
+    });
+    assert.equal(fetchCount, 2);
+    assert.equal(third.consensus.latestVersion, "v7.4.0");
+
+    // Alert rule fires once when clientUpdateEnabled is true
+    const store = createStore({ dataDir: dir });
+    store.updateSettings({
+      rules: { clientUpdateEnabled: true },
+      channels: { ntfyUrl: "https://ntfy.sh/pw-update-test" },
+    });
+    const notifications = [];
+    const manager = createAlertManager({
+      store,
+      nodeLabel: "nuc-01",
+      fetchImpl: async (url, opts) => {
+        notifications.push({ url, opts });
+        return { ok: true, status: 200 };
+      },
+    });
+    const res1 = await manager.evaluateAndNotify({
+      beacon: { connected: false },
+      prometheus: { connected: false },
+      updates: first,
+    });
+    assert.equal(res1.active.length, 1);
+    assert.equal(res1.active[0].rule, "client_update");
+    assert.equal(notifications.length, 1);
+
+    // Subsequent polls do not re-notify for the same release version
+    await manager.evaluateAndNotify({
+      beacon: { connected: false },
+      prometheus: { connected: false },
+      updates: first,
+    });
+    assert.equal(notifications.length, 1);
+  });
+});

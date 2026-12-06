@@ -1,0 +1,18 @@
+# Keep container build contexts minimal and free of secrets or local artifacts.
+.git
+.env
+.env.*
+credentials.json
+*.pem
+*.key
+*.p12
+*.pfx
+data
+node_modules
+test
+README.md
+POCKETS.md
+POCKETS_CHANGES.md
+AGENTS.md
+package.json
+package-lock.json

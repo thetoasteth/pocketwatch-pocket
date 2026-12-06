@@ -1,0 +1,29 @@
+# PocketWatch Grafana service: read-only Ethereum validator monitoring UI.
+# Pinned official multi-arch (arm64 + amd64) image, non-root user.
+FROM docker.io/grafana/grafana:11.6.0
+
+ENV GF_AUTH_ANONYMOUS_ENABLED=true \
+    GF_AUTH_ANONYMOUS_ORG_ROLE=Admin \
+    GF_AUTH_DISABLE_LOGIN_FORM=true \
+    GF_USERS_DEFAULT_THEME=dark \
+    GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/json/overview-setup.json \
+    GF_ANALYTICS_REPORTING_ENABLED=false \
+    GF_ANALYTICS_CHECK_FOR_UPDATES=false \
+    GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false \
+    GF_NEWS_NEWS_FEED_ENABLED=false \
+    GF_SERVER_HTTP_PORT=3000 \
+    GF_SERVER_ROOT_URL=%(protocol)s://%(domain)s/grafana/ \
+    GF_SERVER_SERVE_FROM_SUB_PATH=true \
+    GF_SECURITY_ALLOW_EMBEDDING=true
+
+USER root
+COPY provisioning/datasources/prometheus.yml /etc/grafana/provisioning/datasources/prometheus.yml
+COPY provisioning/dashboards/dashboards.yml /etc/grafana/provisioning/dashboards/dashboards.yml
+COPY provisioning/dashboards/json/ /etc/grafana/provisioning/dashboards/json/
+
+RUN mkdir -p /var/lib/grafana \
+ && chown -R 472:0 /etc/grafana/provisioning /var/lib/grafana \
+ && chmod -R g+rX /etc/grafana/provisioning
+
+USER grafana
+EXPOSE 3000

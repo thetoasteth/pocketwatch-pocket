@@ -1,0 +1,26 @@
+# Changes
+
+One line per change, newest last, each starting with `- `. Pockets shows the
+lines added since the last Update as that version's summary.
+
+- Start from the Pockets basic template
+- Convert PocketWatch to a v1alpha2 read-only Ethereum validator monitoring stack with Prometheus and pre-built Grafana dashboards
+- Pin verified Prometheus v3.5.0 LTS and Grafana 11.6.0 base image tags
+- Add PocketWatch web console with Beacon API validator tracking, attestation ribbons, self-hosted push alerts, and Grafana subpath proxy
+- Update PocketWatch logo to the clean Diamond Dial Ethereum emblem
+- Make PocketWatch favicon transparent and full-size without a dark background tile
+- Preserve unsaved form textfields and focus during periodic telemetry refreshes
+- Allow adding multiple validators at once via comma, space, or newline-separated input
+- Add Observed Withdrawal Sweeps card to the Cockpit page and detect automatic balance-drop sweeps
+- Move Sample Preview toggle button into the sidebar above the connection status panel
+- Expand Node & Host view with clock sync, iowait, load, swap, temperatures, NVMe IOPS/throughput, disk runway, block rate, execution latency, and sidecar status
+- Move original Sample Preview toggle chip above sidebar footer and prevent stale CSS/JS caching after updates
+- Declutter Node & Host layout, deduplicate bind-mounted filesystems, and prefer primary CPU/NVMe temperature sensors
+- Check GitHub releases for Ethereum client updates with cached badges, Cockpit banner, and optional alert rule
+- Add wider spacing around dot separators in update banner and Node & Host cards
+- Replace brownish gold-tinted active tab and banner fills with clean slate surface and gold accent bar
+- Remove inset gold side accent bars from active tabs, selected cards, and banners
+- Highlight client update banner with cool blue callout styling, Update Available pill, and primary CTA buttons
+- Align client version and update badges cleanly across card footers and move sidecar pills to their own row
+- Tidy Node & Host page with uniform client cards, a combined Host panel, and a cleaner top bar
+- Release PocketWatch v1.0.0

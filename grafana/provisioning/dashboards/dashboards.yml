@@ -1,0 +1,14 @@
+apiVersion: 1
+
+providers:
+  - name: PocketWatch
+    orgId: 1
+    folder: PocketWatch
+    folderUid: pocketwatch
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/json
+      foldersFromFilesStructure: false

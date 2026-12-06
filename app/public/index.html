@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PocketWatch — Ethereum Validator Telemetry</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/styles.css?v=3" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="rail" aria-label="Primary navigation">
+        <div class="brand">
+          <img src="/favicon.svg" alt="" class="brand-mark" width="32" height="32" />
+          <div>
+            <div class="brand-name">PocketWatch</div>
+            <div class="brand-sub">Read-Only Staking Console</div>
+          </div>
+        </div>
+
+        <nav class="nav-list">
+          <button class="nav-item active" data-view="cockpit">
+            <span class="nav-icon" aria-hidden="true">◎</span>
+            <span>Cockpit</span>
+          </button>
+          <button class="nav-item" data-view="validators">
+            <span class="nav-icon" aria-hidden="true">◈</span>
+            <span>Validators</span>
+            <span class="nav-pill" id="nav-val-count">0</span>
+          </button>
+          <button class="nav-item" data-view="node">
+            <span class="nav-icon" aria-hidden="true">▣</span>
+            <span>Node &amp; Host</span>
+          </button>
+          <button class="nav-item" data-view="alerts">
+            <span class="nav-icon" aria-hidden="true">△</span>
+            <span>Alerts</span>
+            <span class="nav-pill alert-pill hidden" id="nav-alert-count">0</span>
+          </button>
+          <button class="nav-item" data-view="setup">
+            <span class="nav-icon" aria-hidden="true">⚙</span>
+            <span>Setup</span>
+          </button>
+        </nav>
+
+        <div class="rail-divider"></div>
+
+        <nav class="nav-list" aria-label="External tools">
+          <a class="nav-item nav-external" href="/grafana/" target="_blank" rel="noopener">
+            <span class="nav-icon" aria-hidden="true">▤</span>
+            <span>Grafana</span>
+            <span class="nav-ext" aria-hidden="true">↗</span>
+          </a>
+        </nav>
+
+        <div class="rail-bottom">
+          <label class="toggle-chip rail-sample-toggle" title="Preview the interface with sample validator data">
+            <input type="checkbox" id="toggle-sample" />
+            <span>Sample Preview</span>
+          </label>
+
+          <div class="rail-footer">
+            <div class="conn-row">
+              <span class="dot" id="dot-prom"></span>
+              <span>Prometheus</span>
+              <span class="conn-state" id="state-prom">—</span>
+            </div>
+            <div class="conn-row">
+              <span class="dot" id="dot-beacon"></span>
+              <span>Beacon API</span>
+              <span class="conn-state" id="state-beacon">—</span>
+            </div>
+            <div class="safety-tag">Read-only · Zero signing keys</div>
+          </div>
+        </div>
+      </aside>
+
+      <div class="workspace">
+        <header class="topbar">
+          <div class="page-heading">
+            <div class="page-title-row">
+              <h1 class="page-title" id="hdr-title">Cockpit</h1>
+              <span class="sample-badge hidden" id="hdr-sample-badge">SAMPLE DATA</span>
+            </div>
+            <div class="page-sub mono" id="hdr-node">local-validator</div>
+          </div>
+
+          <div class="topbar-right">
+            <div class="chain-stats">
+              <div class="chain-stat" title="Live 12s Ethereum slot progress">
+                <div class="chain-k">Slot</div>
+                <div class="chain-v mono" id="hdr-slot">—</div>
+                <div class="chain-bar" aria-hidden="true"><i id="slot-bar"></i></div>
+              </div>
+              <div class="chain-stat" title="Slot position within the current epoch">
+                <div class="chain-k">Epoch <span class="chain-k-sub mono" id="hdr-slot-in-epoch">0/32</span></div>
+                <div class="chain-v mono" id="hdr-epoch">—</div>
+                <div class="chain-bar" aria-hidden="true"><i id="epoch-bar"></i></div>
+              </div>
+              <div class="chain-stat">
+                <div class="chain-k">Finalized</div>
+                <div class="chain-v">
+                  <span class="dot" id="hdr-fin-dot"></span>
+                  <span class="mono" id="hdr-finalized">—</span>
+                  <span class="chain-k-sub mono" id="hdr-fin-gap"></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="topbar-actions">
+              <button class="btn btn-subtle" id="btn-refresh" type="button">↻ Refresh</button>
+              <a class="btn btn-gold mobile-grafana-btn" href="/grafana/" target="_blank" rel="noopener">Grafana ↗</a>
+            </div>
+          </div>
+        </header>
+
+        <main class="content" id="main-content" aria-live="polite">
+          <div class="loading-state">Loading telemetry…</div>
+        </main>
+      </div>
+    </div>
+
+    <nav class="mobile-bar" aria-label="Mobile navigation">
+      <button class="mobile-tab active" data-view="cockpit">Cockpit</button>
+      <button class="mobile-tab" data-view="validators">Validators</button>
+      <button class="mobile-tab" data-view="node">Node</button>
+      <button class="mobile-tab" data-view="alerts">Alerts</button>
+      <button class="mobile-tab" data-view="setup">Setup</button>
+    </nav>
+
+    <div class="toast hidden" id="toast" role="status"></div>
+    <script type="module" src="/app.js?v=3"></script>
+  </body>
+</html>

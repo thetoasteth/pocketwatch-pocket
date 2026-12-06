@@ -1,0 +1,415 @@
+{
+  "uid": "pocketwatch-overview",
+  "title": "Overview & Setup",
+  "description": "PocketWatch home dashboard: live Prometheus scrape status, headline validator health, and safe read-only client setup guide.",
+  "tags": ["pocketwatch", "ethereum", "overview"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "editable": true,
+  "graphTooltip": 1,
+  "time": {
+    "from": "now-3h",
+    "to": "now"
+  },
+  "links": [
+    {
+      "title": "PocketWatch Dashboards",
+      "type": "dashboards",
+      "tags": ["pocketwatch"],
+      "asDropdown": false,
+      "includeVars": false,
+      "keepTime": true
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Configured Targets",
+      "description": "Live reachability of every configured Prometheus scrape job (1 = UP, 0 = DOWN).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 5 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "up",
+          "legendFormat": "{{job}}",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red", "index": 0 }, "1": { "text": "UP", "color": "green", "index": 1 } } }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "value_and_name",
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center"
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Consensus Head Slot",
+      "description": "Latest beacon chain head slot reported by the consensus client.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 0, "w": 4, "h": 5 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "max(beacon_head_slot{job=\"consensus\"})",
+          "legendFormat": "Head Slot"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "Not configured",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "blue", "value": null }]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Execution Head Block",
+      "description": "Latest canonical block height reported by the execution client (Geth, Reth, Nethermind, or Besu).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 16, "y": 0, "w": 4, "h": 5 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "max(chain_head_block{job=\"execution\"} or reth_blockchain_tree_canonical_chain_height{job=\"execution\"} or nethermind_blocks{job=\"execution\"} or ethereum_blockchain_height{job=\"execution\"})",
+          "legendFormat": "Head Block"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "Not configured",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "purple", "value": null }]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Host CPU Usage",
+      "description": "Validator host CPU utilization from node_exporter.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 20, "y": 0, "w": 4, "h": 5 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "100 - (avg(rate(node_cpu_seconds_total{job=\"node_exporter\",mode=\"idle\"}[5m])) * 100)",
+          "legendFormat": "CPU %"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "min": 0,
+          "max": 100,
+          "noValue": "Not configured",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 75 },
+              { "color": "red", "value": 90 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Consensus Peers",
+      "description": "Connected P2P peers on the consensus beacon node.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 5, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "max(libp2p_peers{job=\"consensus\"} or beacon_peers{job=\"consensus\"} or p2p_peer_count{job=\"consensus\",state=\"Connected\"} or beacon_peer_count{job=\"consensus\"} or nbc_peers{job=\"consensus\"})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "Not configured",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 10 },
+              { "color": "green", "value": 25 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "area"
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Execution Peers",
+      "description": "Connected P2P peers on the execution client.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 6, "y": 5, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "max(p2p_peers{job=\"execution\"} or reth_network_connected_peers{job=\"execution\"} or nethermind_sync_peers{job=\"execution\"} or ethereum_peer_count{job=\"execution\"})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "Not configured",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 5 },
+              { "color": "green", "value": 15 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "area"
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Host Root / Data Disk Used",
+      "description": "Highest filesystem utilization reported by node_exporter (excluding virtual filesystems).",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 5, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "max(100 - ((node_filesystem_avail_bytes{job=\"node_exporter\",fstype!~\"tmpfs|overlay|squashfs|ramfs|devtmpfs|nsfs\"} / node_filesystem_size_bytes{job=\"node_exporter\",fstype!~\"tmpfs|overlay|squashfs|ramfs|devtmpfs|nsfs\"}) * 100))"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "min": 0,
+          "max": 100,
+          "noValue": "Not configured",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 80 },
+              { "color": "red", "value": 90 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "area"
+      }
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Host RAM Used",
+      "description": "Memory utilization reported by node_exporter.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 18, "y": 5, "w": 6, "h": 4 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "max((1 - (node_memory_MemAvailable_bytes{job=\"node_exporter\"} / node_memory_MemTotal_bytes{job=\"node_exporter\"})) * 100)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "min": 0,
+          "max": 100,
+          "noValue": "Not configured",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 80 },
+              { "color": "red", "value": 92 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "area"
+      }
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "title": "Scrape Target Inventory",
+      "description": "Active scrape jobs generated from your Pockets Runtime variables.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 9, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "up",
+          "format": "table",
+          "instant": true
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true },
+            "indexByName": { "node": 0, "job": 1, "component": 2, "instance": 3, "Value": 4 },
+            "renameByName": { "node": "Node", "job": "Job", "component": "Component", "instance": "Target", "Value": "Status" }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Status" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-background" } }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "footer": { "show": false }
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Scrape Duration by Target",
+      "description": "Time taken by Prometheus to scrape each metrics endpoint.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 12, "y": 9, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "scrape_duration_seconds",
+          "legendFormat": "{{job}} ({{instance}})"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      }
+    },
+    {
+      "id": 11,
+      "type": "text",
+      "title": "Quick-Start: Safely Enable Read-Only Metrics on Your Validator",
+      "gridPos": { "x": 0, "y": 16, "w": 24, "h": 15 },
+      "options": {
+        "mode": "markdown",
+        "content": "## Read-Only Safety Rules\n\nPocketWatch **only scrapes read-only Prometheus telemetry**. It never holds validator keys, never signs messages, and cannot cause slashing.\n\n> **Security checklist before opening metrics ports:**\n> - Bind metrics endpoints **only** to your validator's **Tailscale IP (`100.x.y.z`)** or private **LAN IP** — **never** to a public WAN interface (`0.0.0.0` on an internet-exposed host).\n> - **Never** expose the Validator Keymanager API (`5062`), Engine API (`8551`), or Execution/Beacon write RPCs.\n> - Configure only the URLs you run in **Pockets → Runtime variables**; blank variables are skipped cleanly.\n\n---\n\n### 1. Set Runtime Variables in Pockets\n\n| Variable | Example Value | Purpose |\n|---|---|---|\n| `EL_METRICS_URL` | `http://100.64.0.10:6060/debug/metrics/prometheus` | Execution client metrics (Geth, Reth, Nethermind, Besu) |\n| `CL_METRICS_URL` | `http://100.64.0.10:5054/metrics` | Consensus / beacon node metrics |\n| `VC_METRICS_URL` | `http://100.64.0.10:5064/metrics` | Validator client metrics |\n| `NODE_EXPORTER_URL` | `http://100.64.0.10:9100/metrics` | Host CPU, RAM, NVMe & network (`node_exporter`) |\n| `MEV_BOOST_METRICS_URL` | `http://100.64.0.10:18551/metrics` | Optional MEV-Boost relay telemetry |\n| `NODE_LABEL` | `home-nuc-1` | Friendly display label shown on all charts |\n| `SCRAPE_INTERVAL` | `15s` | Scrape cadence (default `15s`) |\n\n---\n\n### 2. Read-Only `--metrics` Flags by Client (replace `<TAILSCALE_OR_LAN_IP>`)\n\n**Execution Clients (`EL_METRICS_URL`)**\n- **Geth:** `--metrics --metrics.addr <TAILSCALE_OR_LAN_IP> --metrics.port 6060` → `http://<IP>:6060/debug/metrics/prometheus`\n- **Reth:** `--metrics <TAILSCALE_OR_LAN_IP>:9001` → `http://<IP>:9001/metrics`\n- **Nethermind:** `--Metrics.Enabled true --Metrics.ExposeHost <TAILSCALE_OR_LAN_IP> --Metrics.ExposePort 6060` → `http://<IP>:6060/metrics`\n- **Besu:** `--metrics-enabled --metrics-host=<TAILSCALE_OR_LAN_IP> --metrics-port=9545` → `http://<IP>:9545/metrics`\n\n**Consensus & Validator Clients (`CL_METRICS_URL` / `VC_METRICS_URL`)**\n- **Lighthouse:** BN: `--metrics --metrics-address <TAILSCALE_OR_LAN_IP> --metrics-port 5054` · VC: `--metrics --metrics-address <TAILSCALE_OR_LAN_IP> --metrics-port 5064`\n- **Prysm:** BN: `--monitoring-host <TAILSCALE_OR_LAN_IP> --monitoring-port 8080` · VC: `--monitoring-host <TAILSCALE_OR_LAN_IP> --monitoring-port 8081`\n- **Teku:** `--metrics-enabled=true --metrics-interface=<TAILSCALE_OR_LAN_IP> --metrics-port=8008` (single process covers BN + VC)\n- **Nimbus:** `--metrics --metrics-address=<TAILSCALE_OR_LAN_IP> --metrics-port=8008`\n- **Lodestar:** BN: `--metrics --metrics.address <TAILSCALE_OR_LAN_IP> --metrics.port 8008` · VC: `--metrics --metrics.address <TAILSCALE_OR_LAN_IP> --metrics.port 5064`\n\n**Host Metrics (`NODE_EXPORTER_URL`)**\n- **`node_exporter`:** `--web.listen-address=<TAILSCALE_OR_LAN_IP>:9100` → `http://<IP>:9100/metrics`"
+      }
+    }
+  ]
+}

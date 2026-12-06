@@ -1,0 +1,109 @@
+# PocketWatch
+
+Read-only Ethereum solo-staking console and validator monitoring stack for [Pockets](https://runpockets.com). Combines a **desktop-first (mobile-friendly) PocketWatch web app** with **Prometheus** scraping, **pre-provisioned Grafana dashboards** (served seamlessly at `/grafana/`), and **self-hosted push alerts**.
+
+## Read-Only Safety Guarantees
+
+PocketWatch is designed strictly for **read-only observability**:
+
+- **No validator keys, no keystores, no signing:** PocketWatch only reads Prometheus `/metrics` endpoints and standard read-only Beacon Node REST API endpoints (`/eth/v1/...`).
+- **Zero slashing risk:** Nothing in this stack can sign attestations, propose blocks, change fee recipients, or alter validator state.
+- **No privileged containers or host mounts:** All three services run as non-root users inside an isolated Compose network with bounded memory and TSDB retention (`30d` / `2GB`).
+- **Private access by default:** Pockets serves PocketWatch (and its `/grafana/` subpath proxy) over local loopback and optional private Tailscale Serve HTTPS — no public ports exposed.
+
+> **Important Security Rules for Your Validator Node**
+> - Bind client `--metrics` and Beacon REST API endpoints **only** to your validator's **Tailscale IP (`100.x.y.z`)** or private **LAN IP** — **never** bind to `0.0.0.0` on a public internet-facing host.
+> - **Never** expose the Validator Keymanager API (`5062`), Engine API (`8551`), or Execution/Beacon write/admin RPC ports.
+
+## What's Included
+
+1. **PocketWatch Web Console & Alerting Engine (`app/`, entrypoint on port `8080`)**
+   - **Live Slot & Epoch Chronometer:** 12-second slot progress ring, current slot/epoch, and justified vs finalized epoch finality health.
+   - **Validator Watchlist & Attestation Ribbons:** Track validator indices or `0x` pubkeys (including Pectra `0x02` compounding validators) with 32-epoch attestation ribbons, inclusion delay & source/target/head vote ledgers, rolling effectiveness %, balance trajectory sparklines, 24h/7d delta, estimated APR, upcoming/historical block proposals, sync committee tracking, and observed withdrawal sweeps.
+   - **Self-Hosted Push Alerts:** Built-in alert rules with cooldowns, auto-resolution, incident log, and delivery to **Discord**, **ntfy**, **Telegram**, or **generic JSON webhooks** (consecutive missed attestations, missed proposals, sync committee assignments, scrape target down, beacon syncing / EL offline, low peers, high NVMe disk usage, and finality delay).
+   - **Sample Preview Mode:** Toggle **Sample Preview** in the top bar to explore every view before connecting your live validator.
+   - **Built-in `/grafana/` Proxy:** Jump straight into any pre-provisioned Grafana dashboard over the same Pockets URL and Tailscale Serve HTTPS session.
+
+2. **Prometheus (`prom/prometheus:v3.5.0`)**
+   - Dynamically renders its scrape configuration at startup from Pockets **Runtime variables**.
+   - Accepts full HTTP/HTTPS metrics URLs (including custom paths such as Geth's `/debug/metrics/prometheus`), skips blank variables cleanly, and always self-scrapes Prometheus.
+   - Bounded TSDB storage (`--storage.tsdb.retention.time=30d`, `--storage.tsdb.retention.size=2GB`).
+
+3. **Grafana (`grafana/grafana:11.6.0`, mounted at `/grafana/`)**
+   - Dark theme enabled, anonymous Admin access configured (Pockets handles auth and Tailscale Serve access), external telemetry disabled.
+   - Pre-provisioned local Prometheus datasource (`http://prometheus:9090`) and four dashboards:
+     1. **Overview & Setup** — Live scrape target status (`up`), headline node KPIs, scrape latency, and client setup reference.
+     2. **Validator & Consensus Overview** — Sync status, head slot lag, finalized epoch, consensus peers, monitored validators, balances, attestations, block proposals, and memory.
+     3. **Execution Client Overview** — Head block height, block import rate, execution peers, transaction pool, block execution/scrape latency, DB disk I/O, and memory.
+     4. **Host System (`node_exporter`)** — CPU utilization & breakdown, RAM/swap, NVMe/filesystem usage by mountpoint, disk IOPS & throughput, network bandwidth, and uptime.
+
+## Quick Start in Pockets
+
+1. Click **Build & start** in Pockets. PocketWatch boots immediately into the Cockpit view (with an optional **Sample Preview** toggle).
+2. On your Ethereum validator host, enable read-only metrics and/or the read-only Beacon Node REST API bound to your Tailscale or private LAN IP.
+3. Configure any combination of these optional **Runtime variables** in Pockets (or enter `BEACON_API_URL`, watched validators, and alert channels directly in the PocketWatch UI):
+
+| Variable | Kind | Required | Default | Example |
+| --- | --- | --- | --- | --- |
+| `BEACON_API_URL` | plain | No | *(editable in UI)* | `http://100.64.0.10:5052` |
+| `VALIDATOR_INDICES` | plain | No | *(editable in UI)* | `482910,619402` |
+| `EL_METRICS_URL` | plain | No | *(skipped)* | `http://100.64.0.10:6060/debug/metrics/prometheus` |
+| `CL_METRICS_URL` | plain | No | *(skipped)* | `http://100.64.0.10:5054/metrics` |
+| `VC_METRICS_URL` | plain | No | *(skipped)* | `http://100.64.0.10:5064/metrics` |
+| `NODE_EXPORTER_URL` | plain | No | *(skipped)* | `http://100.64.0.10:9100/metrics` |
+| `MEV_BOOST_METRICS_URL` | plain | No | *(skipped)* | `http://100.64.0.10:18551/metrics` |
+| `SCRAPE_INTERVAL` | plain | No | `15s` | `15s` |
+| `NODE_LABEL` | plain | No | `local-validator` | `home-nuc-1` |
+| `ALERT_WEBHOOK_URL` | secret | No | *(editable in UI)* | `https://discord.com/api/webhooks/...` |
+| `TELEGRAM_BOT_TOKEN` | secret | No | *(editable in UI)* | `123456:ABC-DEF...` |
+| `TELEGRAM_CHAT_ID` | plain | No | *(editable in UI)* | `-1001234567890` |
+
+## Enabling Read-Only Metrics & Beacon API by Client
+
+Replace `<NODE_IP>` with your validator's **Tailscale IP** (e.g. `100.64.0.10`) or **private LAN IP** (e.g. `192.168.1.50`).
+
+### Execution Clients (`EL_METRICS_URL`)
+
+- **Geth:** `--metrics --metrics.addr <NODE_IP> --metrics.port 6060` → `http://<NODE_IP>:6060/debug/metrics/prometheus`
+- **Reth:** `--metrics <NODE_IP>:9001` → `http://<NODE_IP>:9001/metrics`
+- **Nethermind:** `--Metrics.Enabled true --Metrics.ExposeHost <NODE_IP> --Metrics.ExposePort 6060` → `http://<NODE_IP>:6060/metrics`
+- **Besu:** `--metrics-enabled --metrics-host=<NODE_IP> --metrics-port=9545` → `http://<NODE_IP>:9545/metrics`
+
+### Consensus & Validator Clients (`CL_METRICS_URL`, `VC_METRICS_URL`, `BEACON_API_URL`)
+
+- **Lighthouse**
+  - Beacon Node: `--metrics --metrics-address <NODE_IP> --metrics-port 5054 --validator-monitor-auto --http --http-address <NODE_IP> --http-port 5052`
+  - Validator Client: `--metrics --metrics-address <NODE_IP> --metrics-port 5064`
+- **Prysm**
+  - Beacon Node: `--monitoring-host <NODE_IP> --monitoring-port 8080 --grpc-gateway-host <NODE_IP> --grpc-gateway-port 3500`
+  - Validator Client: `--monitoring-host <NODE_IP> --monitoring-port 8081`
+- **Teku:** `--metrics-enabled=true --metrics-interface=<NODE_IP> --metrics-port=8008 --rest-api-enabled=true --rest-api-interface=<NODE_IP> --rest-api-port=5051`
+- **Nimbus:** `--metrics --metrics-address=<NODE_IP> --metrics-port=8008 --rest --rest-address=<NODE_IP> --rest-port=5052`
+- **Lodestar**
+  - Beacon Node: `--metrics --metrics.address <NODE_IP> --metrics.port 8008 --rest --rest.address <NODE_IP> --rest.port 9596`
+  - Validator Client: `--metrics --metrics.address <NODE_IP> --metrics.port 5064`
+
+### Host System & Optional MEV-Boost
+
+- **`node_exporter` (`NODE_EXPORTER_URL`):** `--web.listen-address=<NODE_IP>:9100` → `http://<NODE_IP>:9100/metrics`
+- **MEV-Boost (`MEV_BOOST_METRICS_URL`):** expose metrics on `<NODE_IP>` (e.g. `http://<NODE_IP>:18551/metrics`)
+
+## Mobile & Remote Access via Tailscale Serve
+
+1. Enable Pockets' **Tailscale Serve** toggle (or run `pockets tailscale on`).
+2. Open your Pockets URL on desktop or phone — PocketWatch adapts cleanly between desktop sidebar layout and mobile bottom-bar navigation, and `/grafana/` works directly over the same private HTTPS URL.
+
+## Storage & Resource Limits
+
+| Service | Memory Limit | Volume | Backup Policy |
+| --- | --- | --- | --- |
+| `pocketwatch` | `512m` | `pocketwatch-data` (`/data`) | `auto` (watchlist, alert rules, incident & attestation history) |
+| `prometheus` | `1g` | `prometheus-data` (`/prometheus`) | `exclude` (ephemeral TSDB capped at 30d / 2GB) |
+| `grafana` | `512m` | `grafana-data` (`/var/lib/grafana`) | `auto` (preserves custom panels & preferences) |
+
+## Verification & Development
+
+```sh
+npm test
+pockets validate --json
+```
