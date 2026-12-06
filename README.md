@@ -39,7 +39,7 @@ PocketWatch is designed strictly for **read-only observability**:
 
 ## Quick Start in Pockets
 
-1. Click **Build & start** in Pockets. PocketWatch boots immediately into the Cockpit view (with an optional **Sample Preview** toggle).
+1. Click **Build & start** in [Pockets](https://github.com/runpockets/pockets). PocketWatch boots immediately into the Cockpit view (with an optional **Sample Preview** toggle).
 2. On your Ethereum validator host, enable read-only metrics and/or the read-only Beacon Node REST API bound to your Tailscale or private LAN IP.
 3. Configure any combination of these optional **Runtime variables** in Pockets (or enter `BEACON_API_URL`, watched validators, and alert channels directly in the PocketWatch UI):
 
