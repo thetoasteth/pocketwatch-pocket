@@ -24,3 +24,8 @@ lines added since the last Update as that version's summary.
 - Align client version and update badges cleanly across card footers and move sidecar pills to their own row
 - Tidy Node & Host page with uniform client cards, a combined Host panel, and a cleaner top bar
 - Release PocketWatch v1.0.0
+- Make Validators tab mobile-friendly with horizontal picker, responsive KPIs, and contained tables
+- Remove header Refresh button and align mobile Grafana button opposite the tab title
+- Add bottom breathing room to mobile tab bar and keep host metric rate segments together when wrapping
+- Align Execution and Consensus metric rows horizontally across side-by-side Node cards
+- Release PocketWatch v1.0.1

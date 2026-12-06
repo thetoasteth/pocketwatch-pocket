@@ -582,13 +582,13 @@ function renderCockpit(snap) {
 function renderValidatorWatchlistPills(snap) {
   const watchlist = snap.settings?.validators || [];
   if (!watchlist.length) return "";
-  return `<div class="form-row" style="margin-top:10px">
+  return `<div class="val-watchlist-pills">
     ${watchlist
       .map(
         (id) => `
       <span class="pill mono">
         ${esc(id.startsWith("0x") ? shortHex(id) : `#${id}`)}
-        <button type="button" class="btn-subtle" style="border:none;background:none;color:inherit;cursor:pointer;padding:0 2px" data-remove-val="${esc(id)}" title="Remove">×</button>
+        <button type="button" class="pill-remove" data-remove-val="${esc(id)}" title="Remove" aria-label="Remove ${esc(id)}">×</button>
       </span>`,
       )
       .join("")}
@@ -613,7 +613,7 @@ function renderValidatorDetailRegion(snap) {
   );
 
   return `<div class="split-view">
-      <div class="card">
+      <div class="card val-picker-card">
         <div class="card-header">
           <h2 class="card-title">Tracked (${validators.length})</h2>
         </div>
@@ -621,12 +621,12 @@ function renderValidatorDetailRegion(snap) {
           ${validators
             .map(
               (v) => `
-            <button class="val-card ${v.index === active.index ? "selected" : ""}" data-pick-val="${esc(v.index)}">
+            <button type="button" class="val-card ${v.index === active.index ? "selected" : ""}" data-pick-val="${esc(v.index)}" aria-pressed="${v.index === active.index ? "true" : "false"}">
               <div class="val-card-top">
                 <strong class="mono">#${esc(v.index)}</strong>
                 ${statusPill(v.status)}
               </div>
-              <div class="val-card-top mono" style="font-size:12px;color:var(--text-dim)">
+              <div class="val-card-top val-card-meta mono">
                 <span>${fmtEth(v.balanceEth, 4)}</span>
                 <span>${v.effectivenessPct !== null ? `${v.effectivenessPct.toFixed(1)}%` : "—"}</span>
               </div>
@@ -636,54 +636,54 @@ function renderValidatorDetailRegion(snap) {
         </div>
       </div>
 
-      <div style="display:flex;flex-direction:column;gap:16px">
+      <div class="val-detail-stack">
         <div class="card">
-          <div class="card-header">
-            <div>
+          <div class="card-header val-detail-head">
+            <div class="val-detail-id">
               <h2 class="card-title mono">Validator #${esc(active.index)}</h2>
-              <div class="card-sub mono">${esc(shortHex(active.pubkey, 16, 12))}</div>
+              <div class="card-sub mono val-pubkey">${esc(shortHex(active.pubkey, 16, 12))}</div>
             </div>
-            <div class="form-row">
+            <div class="val-badges">
               ${statusPill(active.status)}
               ${active.inSyncCommittee ? `<span class="pill sky">In Sync Committee</span>` : ""}
               <span class="pill gold">${esc(active.withdrawalType?.label || "—")}</span>
             </div>
           </div>
 
-          <div class="grid-3">
-            <div>
+          <div class="val-kpis">
+            <div class="val-kpi">
               <div class="kpi-label">Balance</div>
-              <div class="kpi-value" style="font-size:20px">${fmtEth(active.balanceEth, 4)}</div>
+              <div class="kpi-value val-kpi-value">${fmtEth(active.balanceEth, 4)}</div>
               <div class="card-sub mono">Effective: ${fmtNum(active.effectiveBalanceEth)} ETH</div>
             </div>
-            <div>
+            <div class="val-kpi">
               <div class="kpi-label">Effectiveness (32 ep)</div>
-              <div class="kpi-value" style="font-size:20px">${active.effectivenessPct !== null ? `${active.effectivenessPct.toFixed(1)}%` : "—"}</div>
+              <div class="kpi-value val-kpi-value">${active.effectivenessPct !== null ? `${active.effectivenessPct.toFixed(1)}%` : "—"}</div>
               <div class="card-sub mono">Consecutive misses: ${active.consecutiveMisses}</div>
             </div>
-            <div>
+            <div class="val-kpi val-kpi-delta">
               <div class="kpi-label">24h / 7d Delta</div>
-              <div class="kpi-value" style="font-size:20px">${fmtSignedEth(active.delta24hEth)}</div>
+              <div class="kpi-value val-kpi-value">${fmtSignedEth(active.delta24hEth)}</div>
               <div class="card-sub mono">7d: ${fmtSignedEth(active.delta7dEth)} ${active.estimatedAprPct ? `· ~${active.estimatedAprPct}% APR` : ""}</div>
             </div>
           </div>
 
-          <div style="margin-top:14px">
-            <div class="kpi-label" style="margin-bottom:6px">Balance Trajectory</div>
+          <div class="val-spark-section">
+            <div class="kpi-label val-spark-label">Balance Trajectory</div>
             ${renderSparkline(
               (active.balanceHistory || []).map((b) => ({ ts: b.ts, value: b.balanceGwei / 1e9 })),
               { color: "#22c55e" },
             )}
           </div>
 
-          <div class="grid-2" style="margin-top:12px;font-size:12px">
+          <div class="val-meta">
             <div class="card-sub">Withdrawal address: <span class="mono">${esc(shortHex(active.withdrawalAddress, 12, 8))}</span></div>
             <div class="card-sub">Activation epoch: <span class="mono">${esc(active.activationEpoch || "—")}</span></div>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-header">
+          <div class="card-header val-ledger-head">
             <h2 class="card-title">Attestation Epoch Ledger</h2>
             ${renderAttestationRibbon(active.attestations)}
           </div>
@@ -735,7 +735,7 @@ function renderValidators(snap) {
           <div class="card-sub">Track validator indices or <code>0x</code> pubkeys — enter one or paste multiple separated by commas, spaces, or newlines (stored locally in PocketWatch).</div>
         </div>
       </div>
-      <form id="form-add-val" class="form-row">
+      <form id="form-add-val" class="form-row val-add-form">
         <div class="field">
           <input type="text" id="input-add-val" placeholder="e.g. 482910, 482911, 482912 or 0x... pubkeys" required />
         </div>
@@ -922,14 +922,16 @@ function renderNode(snap) {
   // ---- Host metric values ----
   const pct = (v) => (isNum(v) ? withUnit(`${Number(v).toFixed(1)}%`) : "—");
 
+  const nowrap = (text) => `<span class="nowrap">${text}</span>`;
+
   const cpuHint = [
-    isNum(host.cpuIowaitPct) ? `${host.cpuIowaitPct.toFixed(1)}% iowait` : null,
-    host.cpuCores ? `${fmtNum(host.cpuCores)} cores` : null,
+    isNum(host.cpuIowaitPct) ? nowrap(`${host.cpuIowaitPct.toFixed(1)}% iowait`) : null,
+    host.cpuCores ? nowrap(`${fmtNum(host.cpuCores)} cores`) : null,
   ].filter(Boolean).join(sep);
 
   const ramHint = [
-    isNum(host.ramUsedBytes) && isNum(host.ramTotalBytes) ? `${fmtBytes(host.ramUsedBytes)} / ${fmtBytes(host.ramTotalBytes)}` : null,
-    host.swapTotalBytes > 0 && host.swapUsedBytes > 0 ? `swap ${fmtBytes(host.swapUsedBytes)}` : null,
+    isNum(host.ramUsedBytes) && isNum(host.ramTotalBytes) ? nowrap(`${fmtBytes(host.ramUsedBytes)} / ${fmtBytes(host.ramTotalBytes)}`) : null,
+    host.swapTotalBytes > 0 && host.swapUsedBytes > 0 ? nowrap(`swap ${fmtBytes(host.swapUsedBytes)}`) : null,
   ].filter(Boolean).join(sep);
 
   const diskVal =
@@ -938,7 +940,7 @@ function renderNode(snap) {
       : "—";
   const diskHint =
     isNum(host.diskReadBps) || isNum(host.diskWriteBps)
-      ? `${fmtByteRate(host.diskReadBps)} r${sep}${fmtByteRate(host.diskWriteBps)} w`
+      ? `${nowrap(`${fmtByteRate(host.diskReadBps)} r`)}${sep}${nowrap(`${fmtByteRate(host.diskWriteBps)} w`)}`
       : "";
 
   let netVal = "—";
@@ -1315,12 +1317,27 @@ Host:       node_exporter --web.listen-address=&lt;IP&gt;:9100</div>
   `;
 }
 
+function scrollSelectedValidatorIntoView() {
+  const list = $("#val-detail-region .val-list");
+  const selected = list?.querySelector(".val-card.selected");
+  if (!list || !selected) return;
+  if (list.scrollWidth > list.clientWidth) {
+    selected.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+}
+
 function updateValidatorsInPlace(snap) {
   const pillsEl = $("#val-watchlist-pills");
   const detailEl = $("#val-detail-region");
   if (!pillsEl || !detailEl) return false;
+  const prevList = detailEl.querySelector(".val-list");
+  const prevScrollLeft = prevList ? prevList.scrollLeft : 0;
   pillsEl.innerHTML = renderValidatorWatchlistPills(snap);
   detailEl.innerHTML = renderValidatorDetailRegion(snap);
+  const nextList = detailEl.querySelector(".val-list");
+  if (nextList && prevScrollLeft > 0) {
+    nextList.scrollLeft = prevScrollLeft;
+  }
   bindValidatorDynamicHandlers();
   return true;
 }
@@ -1384,6 +1401,7 @@ function render() {
   main.dataset.renderedView = state.view;
   bindViewHandlers();
   formDrafts.restoreWithin(main);
+  if (state.view === "validators") scrollSelectedValidatorIntoView();
 }
 
 function setView(view) {
@@ -1400,6 +1418,7 @@ function bindValidatorDynamicHandlers() {
     btn.addEventListener("click", () => {
       state.selectedValidator = btn.dataset.pickVal;
       render();
+      scrollSelectedValidatorIntoView();
     });
   });
 
@@ -1707,10 +1726,6 @@ function setSampleMode(enabled) {
 
 $("#toggle-sample")?.addEventListener("change", (e) => {
   setSampleMode(e.target.checked);
-});
-
-$("#btn-refresh").addEventListener("click", () => {
-  loadSnapshot(true);
 });
 
 updateChronometerTick();

@@ -2,10 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>PocketWatch — Ethereum Validator Telemetry</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="stylesheet" href="/styles.css?v=3" />
+    <link rel="stylesheet" href="/styles.css?v=7" />
   </head>
   <body>
     <div class="shell">
@@ -77,39 +77,35 @@
 
       <div class="workspace">
         <header class="topbar">
-          <div class="page-heading">
-            <div class="page-title-row">
-              <h1 class="page-title" id="hdr-title">Cockpit</h1>
-              <span class="sample-badge hidden" id="hdr-sample-badge">SAMPLE DATA</span>
+          <div class="topbar-head">
+            <div class="page-heading">
+              <div class="page-title-row">
+                <h1 class="page-title" id="hdr-title">Cockpit</h1>
+                <span class="sample-badge hidden" id="hdr-sample-badge">SAMPLE DATA</span>
+              </div>
+              <div class="page-sub mono" id="hdr-node">local-validator</div>
             </div>
-            <div class="page-sub mono" id="hdr-node">local-validator</div>
+            <a class="btn btn-gold mobile-grafana-btn" href="/grafana/" target="_blank" rel="noopener">Grafana ↗</a>
           </div>
 
-          <div class="topbar-right">
-            <div class="chain-stats">
-              <div class="chain-stat" title="Live 12s Ethereum slot progress">
-                <div class="chain-k">Slot</div>
-                <div class="chain-v mono" id="hdr-slot">—</div>
-                <div class="chain-bar" aria-hidden="true"><i id="slot-bar"></i></div>
-              </div>
-              <div class="chain-stat" title="Slot position within the current epoch">
-                <div class="chain-k">Epoch <span class="chain-k-sub mono" id="hdr-slot-in-epoch">0/32</span></div>
-                <div class="chain-v mono" id="hdr-epoch">—</div>
-                <div class="chain-bar" aria-hidden="true"><i id="epoch-bar"></i></div>
-              </div>
-              <div class="chain-stat">
-                <div class="chain-k">Finalized</div>
-                <div class="chain-v">
-                  <span class="dot" id="hdr-fin-dot"></span>
-                  <span class="mono" id="hdr-finalized">—</span>
-                  <span class="chain-k-sub mono" id="hdr-fin-gap"></span>
-                </div>
-              </div>
+          <div class="chain-stats">
+            <div class="chain-stat" title="Live 12s Ethereum slot progress">
+              <div class="chain-k">Slot</div>
+              <div class="chain-v mono" id="hdr-slot">—</div>
+              <div class="chain-bar" aria-hidden="true"><i id="slot-bar"></i></div>
             </div>
-
-            <div class="topbar-actions">
-              <button class="btn btn-subtle" id="btn-refresh" type="button">↻ Refresh</button>
-              <a class="btn btn-gold mobile-grafana-btn" href="/grafana/" target="_blank" rel="noopener">Grafana ↗</a>
+            <div class="chain-stat" title="Slot position within the current epoch">
+              <div class="chain-k">Epoch <span class="chain-k-sub mono" id="hdr-slot-in-epoch">0/32</span></div>
+              <div class="chain-v mono" id="hdr-epoch">—</div>
+              <div class="chain-bar" aria-hidden="true"><i id="epoch-bar"></i></div>
+            </div>
+            <div class="chain-stat">
+              <div class="chain-k">Finalized</div>
+              <div class="chain-v">
+                <span class="dot" id="hdr-fin-dot"></span>
+                <span class="mono" id="hdr-finalized">—</span>
+                <span class="chain-k-sub mono" id="hdr-fin-gap"></span>
+              </div>
             </div>
           </div>
         </header>
@@ -129,6 +125,6 @@
     </nav>
 
     <div class="toast hidden" id="toast" role="status"></div>
-    <script type="module" src="/app.js?v=3"></script>
+    <script type="module" src="/app.js?v=7"></script>
   </body>
 </html>
