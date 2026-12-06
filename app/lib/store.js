@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const DEFAULT_ALERT_RULES = {
+  nodeUnreachableEnabled: true,
+  nodeUnreachablePolls: 3,
   missedAttestationsEnabled: true,
   missedAttestationsStreak: 2,
   missedProposalEnabled: true,
@@ -293,6 +295,7 @@ export function createStore({ dataDir, env = process.env }) {
     if (rules && typeof rules === "object") {
       const next = { ...state.rules };
       const boolKeys = [
+        "nodeUnreachableEnabled",
         "missedAttestationsEnabled",
         "missedProposalEnabled",
         "syncCommitteeEnabled",
@@ -307,6 +310,7 @@ export function createStore({ dataDir, env = process.env }) {
         if (typeof rules[k] === "boolean") next[k] = rules[k];
       }
       const numBounds = {
+        nodeUnreachablePolls: [1, 20],
         missedAttestationsStreak: [1, 32],
         minConsensusPeers: [1, 200],
         minExecutionPeers: [1, 200],
@@ -372,16 +376,51 @@ export function createStore({ dataDir, env = process.env }) {
     const key = String(validatorIndex);
     const list = state.history.balances[key] || [];
     const last = list[list.length - 1];
-    // Keep at most one point per epoch (or 6 minutes)
+    // Keep at most one point per epoch
     if (last && last.epoch === snapshot.epoch) {
       list[list.length - 1] = snapshot;
     } else {
       list.push(snapshot);
-      if (list.length > 240) {
-        list.splice(0, list.length - 240);
+    }
+
+    // Retain up to 8 days of history so 7d deltas & APR are accurate across both
+    // Ethereum mainnet (6.4m epochs) and faster chains like Gnosis (80s epochs),
+    // while keeping state.json compact by downsampling points older than 26h to 1/hour.
+    const latestTs = Number(snapshot.ts || Date.now());
+    const maxAgeCutoff = latestTs - 8 * 24 * 3600 * 1000;
+    const recentCutoff = latestTs - 26 * 3600 * 1000;
+    const HOUR_MS = 3600 * 1000;
+    const SIX_MIN_MS = 6 * 60 * 1000;
+
+    const olderBuckets = new Map();
+    const recentAll = [];
+    for (const pt of list) {
+      const ts = Number(pt.ts || 0);
+      if (ts < maxAgeCutoff) continue;
+      if (ts < recentCutoff) {
+        olderBuckets.set(Math.floor(ts / HOUR_MS), pt);
+      } else {
+        recentAll.push(pt);
       }
     }
-    state.history.balances[key] = list;
+
+    // Keep the most recent 64 points at full per-epoch resolution for sparklines,
+    // and downsample any earlier points within the 26h window to at most 1 per 6 minutes.
+    let compactRecent = recentAll;
+    if (recentAll.length > 64) {
+      const tail = recentAll.slice(-64);
+      const head = recentAll.slice(0, -64);
+      const midBuckets = new Map();
+      for (const pt of head) {
+        midBuckets.set(Math.floor(Number(pt.ts || 0) / SIX_MIN_MS), pt);
+      }
+      compactRecent = [...midBuckets.values(), ...tail];
+    }
+
+    const compacted = [...olderBuckets.values(), ...compactRecent].sort(
+      (a, b) => Number(a.ts || 0) - Number(b.ts || 0),
+    );
+    state.history.balances[key] = compacted;
   }
 
   function recordProposal(proposal) {

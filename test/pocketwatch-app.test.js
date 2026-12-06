@@ -10,9 +10,15 @@ import {
   classifyWithdrawalPrefix,
   extractWithdrawalAddress,
   computeEffectiveness,
+  computeRewardStats,
+  parseChainSpec,
   createBeaconClient,
 } from "../app/lib/beacon.js";
-import { evaluateAlertConditions, createAlertManager } from "../app/lib/alerts.js";
+import {
+  evaluateAlertConditions,
+  createAlertManager,
+  dispatchNotification,
+} from "../app/lib/alerts.js";
 import { createPrometheusClient } from "../app/lib/prometheus.js";
 import { parseClientVersion, compareSemver, createReleaseChecker } from "../app/lib/releases.js";
 import { createApp } from "../app/server.js";
@@ -910,5 +916,431 @@ test("release checker parses client versions, caches GitHub lookups, and feeds c
       updates: first,
     });
     assert.equal(notifications.length, 1);
+  });
+});
+
+test("alert manager alerts on unreachable sources, holds resolution while down, respects ack, and enforces timeouts", async () => {
+  await withTempDir(async (dir) => {
+    const store = createStore({ dataDir: dir });
+    store.updateSettings({
+      rules: { nodeUnreachablePolls: 2, cooldownMinutes: 10 },
+      channels: { ntfyUrl: "https://ntfy.sh/pw-reliability-test" },
+    });
+
+    let fakeNow = Date.parse("2026-12-07T00:00:00Z");
+    const sent = [];
+    const manager = createAlertManager({
+      store,
+      nodeLabel: "nuc-01",
+      nowImpl: () => fakeNow,
+      fetchImpl: async (url, opts) => {
+        sent.push({ url, title: opts.headers?.Title || "", body: opts.body });
+        return { ok: true, status: 200 };
+      },
+    });
+
+    // 1. Trigger a warning missed-attestation alert and a Prometheus target-down alert
+    const res1 = await manager.evaluateAndNotify({
+      beacon: {
+        configured: true,
+        connected: true,
+        node: { isSyncing: false, syncDistance: 0, elOffline: false, currentEpoch: 100 },
+        finality: { justifiedEpoch: 100, finalizedEpoch: 99, gap: 1 },
+        syncCommittee: { watchedInCommittee: [] },
+        validators: [{ index: "42", consecutiveMisses: 2 }],
+        proposals: [],
+      },
+      prometheus: {
+        configured: true,
+        connected: true,
+        targets: [{ job: "execution", instance: "10.0.0.1:6060", health: "down", lastError: "refused" }],
+        consensus: { peers: 40 },
+        execution: { peers: 20 },
+        host: { diskMaxPct: 50 },
+      },
+    });
+    assert.equal(res1.active.length, 2);
+    assert.equal(sent.length, 2);
+
+    // 2. Acknowledge active alerts; advancing past cooldown must NOT resend
+    manager.acknowledgeAll();
+    fakeNow += 20 * 60 * 1000;
+    await manager.evaluateAndNotify({
+      beacon: {
+        configured: true,
+        connected: true,
+        node: { isSyncing: false, syncDistance: 0, elOffline: false, currentEpoch: 101 },
+        finality: { justifiedEpoch: 101, finalizedEpoch: 100, gap: 1 },
+        syncCommittee: { watchedInCommittee: [] },
+        validators: [{ index: "42", consecutiveMisses: 2 }],
+        proposals: [],
+      },
+      prometheus: {
+        configured: true,
+        connected: true,
+        targets: [{ job: "execution", instance: "10.0.0.1:6060", health: "down", lastError: "refused" }],
+        consensus: { peers: 40 },
+        execution: { peers: 20 },
+        host: { diskMaxPct: 50 },
+      },
+    });
+    assert.equal(sent.length, 2);
+
+    // 3. Severity escalation (warning -> critical) overrides acknowledgement and re-notifies
+    fakeNow += 60 * 1000;
+    const resEscalated = await manager.evaluateAndNotify({
+      beacon: {
+        configured: true,
+        connected: true,
+        node: { isSyncing: false, syncDistance: 0, elOffline: false, currentEpoch: 102 },
+        finality: { justifiedEpoch: 102, finalizedEpoch: 101, gap: 1 },
+        syncCommittee: { watchedInCommittee: [] },
+        validators: [{ index: "42", consecutiveMisses: 4 }],
+        proposals: [],
+      },
+      prometheus: {
+        configured: true,
+        connected: true,
+        targets: [{ job: "execution", instance: "10.0.0.1:6060", health: "down", lastError: "refused" }],
+        consensus: { peers: 40 },
+        execution: { peers: 20 },
+        host: { diskMaxPct: 50 },
+      },
+    });
+    assert.equal(sent.length, 3);
+    const attAlert = resEscalated.active.find((a) => a.key === "missed_attestations:42");
+    assert.equal(attAlert.severity, "critical");
+    assert.equal(attAlert.acknowledged, false);
+
+    // 4. Both Beacon and Prometheus go down: existing alerts MUST NOT resolve or send [RESOLVED]
+    const sentBeforeOutage = sent.length;
+    fakeNow += 15 * 1000;
+    const outage1 = await manager.evaluateAndNotify({
+      beacon: { configured: true, connected: false, error: "ECONNREFUSED" },
+      prometheus: { configured: true, connected: false, error: "ECONNREFUSED" },
+    });
+    assert.equal(outage1.active.length, 2);
+    assert.equal(sent.length, sentBeforeOutage);
+    assert.ok(!sent.some((s) => s.title.includes("[RESOLVED]")));
+
+    // 5. Second consecutive outage poll hits threshold (2) -> fires unreachable CRITICAL alerts
+    fakeNow += 15 * 1000;
+    const outage2 = await manager.evaluateAndNotify({
+      beacon: { configured: true, connected: false, error: "ECONNREFUSED" },
+      prometheus: { configured: true, connected: false, error: "ECONNREFUSED" },
+    });
+    assert.equal(outage2.active.length, 4);
+    assert.ok(outage2.active.some((a) => a.key === "source:beacon_unreachable"));
+    assert.ok(outage2.active.some((a) => a.key === "source:prometheus_unreachable"));
+    assert.equal(sent.length, sentBeforeOutage + 2);
+
+    // 6. Both recover cleanly -> unreachable + cleared alerts resolve
+    fakeNow += 60 * 1000;
+    const recovered = await manager.evaluateAndNotify({
+      beacon: {
+        configured: true,
+        connected: true,
+        node: { isSyncing: false, syncDistance: 0, elOffline: false, currentEpoch: 105 },
+        finality: { justifiedEpoch: 105, finalizedEpoch: 104, gap: 1 },
+        syncCommittee: { watchedInCommittee: [] },
+        validators: [{ index: "42", consecutiveMisses: 0 }],
+        proposals: [],
+      },
+      prometheus: {
+        configured: true,
+        connected: true,
+        targets: [{ job: "execution", instance: "10.0.0.1:6060", health: "up", lastError: "" }],
+        consensus: { peers: 40 },
+        execution: { peers: 20 },
+        host: { diskMaxPct: 50 },
+      },
+    });
+    assert.equal(recovered.active.length, 0);
+    assert.ok(sent.some((s) => s.title.includes("[RESOLVED]")));
+
+    // 7. Hanging webhook times out cleanly in parallel without blocking other channels
+    const deliveries = await dispatchNotification(
+      {
+        webhookUrl: "https://example.invalid/hang",
+        ntfyUrl: "https://ntfy.sh/pw-fast",
+      },
+      { rule: "test", severity: "critical", title: "Timeout test", message: "hello" },
+      {
+        timeoutMs: 60,
+        fetchImpl: (url) => {
+          if (url.includes("hang")) return new Promise(() => {});
+          return Promise.resolve({ ok: true, status: 200 });
+        },
+      },
+    );
+    const webhookRes = deliveries.find((d) => d.channel === "webhook");
+    const ntfyRes = deliveries.find((d) => d.channel === "ntfy");
+    assert.equal(webhookRes.ok, false);
+    assert.match(webhookRes.error, /timed out/i);
+    assert.equal(ntfyRes.ok, true);
+  });
+});
+
+test("Beacon client handles last-slot proposals, transient fetch errors, block fetch caching, and Gnosis spec", async () => {
+  const gnosisSpec = parseChainSpec({
+    SECONDS_PER_SLOT: "5",
+    SLOTS_PER_EPOCH: "16",
+    EPOCHS_PER_SYNC_COMMITTEE_PERIOD: "512",
+    CONFIG_NAME: "gnosis",
+    DEPOSIT_CHAIN_ID: "100",
+  });
+  assert.equal(gnosisSpec.secondsPerSlot, 5);
+  assert.equal(gnosisSpec.slotsPerEpoch, 16);
+  assert.equal(gnosisSpec.epochsPerSyncCommitteePeriod, 512);
+  assert.equal(gnosisSpec.currencySymbol, "mGNO");
+
+  // Protocol weights: source(14) + target(26) without head(14) = 40/54 = 74.1%
+  assert.equal(
+    computeEffectiveness([{ status: "suboptimal", sourceHit: true, targetHit: true, headHit: false }]),
+    74.1,
+  );
+  // Exact ideal_rewards ratio takes precedence when present
+  assert.equal(
+    computeEffectiveness([
+      { status: "suboptimal", sourceHit: true, targetHit: true, headHit: false, rewardGwei: 12000, idealRewardGwei: 15000 },
+    ]),
+    80,
+  );
+
+  await withTempDir(async (dir) => {
+    const store = createStore({
+      dataDir: dir,
+      env: { BEACON_API_URL: "http://100.64.0.10:5052", VALIDATOR_INDICES: "100" },
+    });
+
+    let phase = 1;
+    const blockFetchCounts = new Map();
+
+    const mockFetch = async (url, opts = {}) => {
+      const p = new URL(url).pathname;
+      if (p === "/eth/v1/config/spec") {
+        return {
+          data: {
+            SECONDS_PER_SLOT: "5",
+            SLOTS_PER_EPOCH: "16",
+            EPOCHS_PER_SYNC_COMMITTEE_PERIOD: "512",
+            CONFIG_NAME: "gnosis",
+            DEPOSIT_CHAIN_ID: "100",
+          },
+        };
+      }
+      if (p === "/eth/v1/beacon/genesis") return { data: { genesis_time: "1638993340" } };
+      if (p === "/eth/v1/node/version") return { data: { version: "Lighthouse/v7.0.0" } };
+      if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
+        return { data: { current_justified: { epoch: "10" }, finalized: { epoch: "9" } } };
+      }
+      if (p === "/eth/v1/node/syncing") {
+        // Epoch 10 on Gnosis (16 slots/epoch) is slots 160..175; last slot is 175.
+        // Phase 1: headSlot=174 (epoch 10, slot 175 scheduled, slot 170 transient error)
+        // Phase 2: headSlot=176 (epoch 11, slot 175 404 missed, slot 170 succeeds proposed)
+        // Phase 3: headSlot=177 (epoch 11, settled slots 170 & 175 must NOT be re-fetched)
+        const slot = phase === 1 ? "174" : phase === 2 ? "176" : "177";
+        return { data: { head_slot: slot, sync_distance: "0", is_syncing: false, el_offline: false } };
+      }
+      if (p === "/eth/v1/beacon/states/head/validators") {
+        return {
+          data: [
+            {
+              index: "100",
+              balance: "32010000000",
+              status: "active_ongoing",
+              validator: {
+                pubkey: "0x" + "22".repeat(48),
+                withdrawal_credentials: "0x01" + "00".repeat(31),
+                effective_balance: "32000000000",
+                slashed: false,
+                activation_epoch: "0",
+              },
+            },
+          ],
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/sync_committees") {
+        return { data: { validators: ["100"] } };
+      }
+      if (p === "/eth/v1/validator/duties/proposer/10") {
+        return {
+          data: [
+            { slot: "170", validator_index: "100" },
+            { slot: "175", validator_index: "100" },
+          ],
+        };
+      }
+      if (p === "/eth/v1/validator/duties/proposer/11") {
+        return { data: [] };
+      }
+      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
+        return {
+          data: {
+            ideal_rewards: [{ effective_balance: "32000000000", source: "4000", target: "7600", head: "4000" }],
+            total_rewards: [{ validator_index: "100", source: "4000", target: "7600", head: "0" }],
+          },
+        };
+      }
+      if (p.startsWith("/eth/v2/beacon/blocks/")) {
+        const slot = Number(p.split("/").pop());
+        blockFetchCounts.set(slot, (blockFetchCounts.get(slot) || 0) + 1);
+        if (slot === 170) {
+          if (phase === 1) {
+            throw new Error("Simulated transient network timeout");
+          }
+          return { data: { message: { body: { execution_payload: { withdrawals: [] } } } } };
+        }
+        if (slot === 175) {
+          const err = new Error("Beacon API 404 on /eth/v2/beacon/blocks/175");
+          err.status = 404;
+          throw err;
+        }
+      }
+      throw new Error(`Unexpected mock URL ${p}`);
+    };
+
+    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+
+    // Phase 1: slot 170 hits transient timeout -> stays scheduled (NOT missed); slot 175 scheduled
+    phase = 1;
+    const snap1 = await client.collectSnapshot();
+    assert.equal(snap1.clock.secondsPerSlot, 5);
+    assert.equal(snap1.clock.slotsPerEpoch, 16);
+    assert.equal(snap1.clock.epochsPerSyncCommitteePeriod, 512);
+    assert.equal(snap1.clock.currencySymbol, "mGNO");
+    assert.equal(snap1.node.currentEpoch, 10);
+    assert.equal(snap1.validators[0].attestations[0].inclusionDelay, undefined);
+    assert.equal(snap1.validators[0].attestations[0].efficiencyPct, 74.4);
+    assert.equal(snap1.proposals.find((x) => x.slot === 170).status, "scheduled");
+    assert.equal(snap1.proposals.find((x) => x.slot === 175).status, "scheduled");
+
+    // Sync committee alert on Gnosis uses 512 epochs/period (~11h)
+    const scFindings = evaluateAlertConditions({
+      rules: store.getState().rules,
+      beacon: snap1,
+      prometheus: { connected: true },
+    });
+    const sc = scFindings.find((f) => f.rule === "sync_committee");
+    assert.ok(sc);
+    assert.match(sc.message, /~11h window/);
+
+    // Phase 2: epoch rolls over to 11; slot 175 is checked and marked missed via 404,
+    // and slot 170 retries and settles as proposed
+    phase = 2;
+    const snap2 = await client.collectSnapshot();
+    assert.equal(snap2.proposals.find((x) => x.slot === 175).status, "missed");
+    assert.equal(snap2.proposals.find((x) => x.slot === 170).status, "proposed");
+    assert.equal(blockFetchCounts.get(170), 2);
+    assert.equal(blockFetchCounts.get(175), 1);
+
+    // Phase 3: subsequent poll must NOT re-fetch already-settled blocks
+    phase = 3;
+    await client.collectSnapshot();
+    assert.equal(blockFetchCounts.get(170), 2);
+    assert.equal(blockFetchCounts.get(175), 1);
+  });
+});
+
+test("Balance history retains 7+ days compactly and APR handles withdrawal sweeps accurately", async () => {
+  await withTempDir((dir) => {
+    const store = createStore({ dataDir: dir });
+    const HOUR_MS = 3600 * 1000;
+    const baseTs = Date.parse("2026-12-01T00:00:00Z");
+
+    // 1. Short 25h history must NOT fabricate a 7d delta
+    const shortHistory = [];
+    for (let h = 0; h <= 25; h += 1) {
+      shortHistory.push({
+        ts: baseTs + h * HOUR_MS,
+        epoch: h * 9,
+        balanceGwei: 32_000_000_000 + h * 114_000,
+        effectiveGwei: 32_000_000_000,
+      });
+    }
+    const shortStats = computeRewardStats(shortHistory, 32_000_000_000);
+    assert.ok(shortStats.delta24hGwei > 0);
+    assert.equal(shortStats.delta7dGwei, null);
+    assert.ok(shortStats.estimatedAprPct > 2.5 && shortStats.estimatedAprPct < 4.0);
+
+    // 2. Full 7.5-day history stored via recordBalanceSnapshot (even at fast 80s Gnosis epochs)
+    // stays compact AND covers real 7d delta with an automatic withdrawal sweep inside the window
+    const EPOCH_MS = 80 * 1000;
+    const totalEpochs = Math.floor((7.5 * 24 * HOUR_MS) / EPOCH_MS);
+    let bal = 32_000_000_000;
+    const sweepEpoch = Math.floor(totalEpochs * 0.6);
+    for (let ep = 0; ep <= totalEpochs; ep += 1) {
+      bal += 2_600; // ~3.2% APR at 80s epochs on 32e9 effective balance
+      if (ep === sweepEpoch) {
+        bal = 32_000_000_000; // automatic sweep skims accumulated rewards back to 32e9
+      }
+      store.recordBalanceSnapshot("77", {
+        ts: baseTs + ep * EPOCH_MS,
+        epoch: ep,
+        balanceGwei: bal,
+        effectiveGwei: 32_000_000_000,
+      });
+    }
+
+    const stored = store.getState().history.balances["77"];
+    assert.ok(stored.length <= 500, `Expected compact history (<= 500 pts), got ${stored.length} points`);
+    const spanDays = (stored[stored.length - 1].ts - stored[0].ts) / (24 * HOUR_MS);
+    assert.ok(spanDays >= 7.0, `Expected >= 7 days span, got ${spanDays.toFixed(2)} days`);
+
+    const statsWithSweep = computeRewardStats(stored, 32_000_000_000);
+    assert.ok(statsWithSweep.delta24hGwei > 0);
+    assert.ok(statsWithSweep.delta7dGwei > 0);
+    assert.ok(
+      statsWithSweep.estimatedAprPct !== null &&
+        statsWithSweep.estimatedAprPct > 2.5 &&
+        statsWithSweep.estimatedAprPct < 4.5,
+      `Expected ~3.2% APR despite sweep, got ${statsWithSweep.estimatedAprPct}`,
+    );
+  });
+});
+
+test("HTTP server skips GitHub release checks when clientUpdateEnabled is false", async () => {
+  await withTempDir(async (dir) => {
+    let releaseCalls = 0;
+    const app = createApp({
+      dataDir: dir,
+      prometheusUrl: "http://127.0.0.1:1",
+      pollIntervalMs: 0,
+      env: { BEACON_API_URL: "http://100.64.0.10:5052" },
+      fetchImpl: async (url) => {
+        const p = new URL(url).pathname;
+        if (p === "/eth/v1/node/syncing") {
+          return { data: { head_slot: "100", sync_distance: "0", is_syncing: false, el_offline: false } };
+        }
+        if (p === "/eth/v1/node/version") return { data: { version: "Lighthouse/v7.0.0" } };
+        if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
+          return { data: { current_justified: { epoch: "3" }, finalized: { epoch: "2" } } };
+        }
+        if (p === "/eth/v1/beacon/genesis") return { data: { genesis_time: "1606824023" } };
+        if (p === "/eth/v1/config/spec") return { data: {} };
+        return { data: {} };
+      },
+      fetchReleaseImpl: async () => {
+        releaseCalls += 1;
+        return {
+          latestVersion: "v7.1.0",
+          tagName: "v7.1.0",
+          releaseUrl: "https://github.com/sigp/lighthouse/releases/tag/v7.1.0",
+          publishedAt: "2026-12-01T00:00:00Z",
+        };
+      },
+    });
+
+    // Default clientUpdateEnabled is false -> zero GitHub calls
+    const snapOff = await app.refresh();
+    assert.equal(releaseCalls, 0);
+    assert.equal(snapOff.updates.consensus, null);
+
+    // Enabling clientUpdateEnabled queries GitHub and surfaces update info
+    app.store.updateSettings({ rules: { clientUpdateEnabled: true } });
+    const snapOn = await app.refresh();
+    assert.equal(releaseCalls, 1);
+    assert.equal(snapOn.updates.consensus.updateAvailable, true);
+    assert.equal(snapOn.updates.consensus.latestVersion, "v7.1.0");
   });
 });

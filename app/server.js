@@ -228,11 +228,13 @@ export function createApp({
           prometheus.collectSnapshot(),
           beacon.collectSnapshot(),
         ]);
-        const updatesSnap = await releaseChecker.checkStack({
-          consensusVersion: beaconSnap.node?.version || "",
-          executionVersion: promSnap.execution?.version || "",
-          executionHint: promSnap.execution?.clientHint || "",
-        });
+        const updatesSnap = store.getState().rules.clientUpdateEnabled
+          ? await releaseChecker.checkStack({
+              consensusVersion: beaconSnap.node?.version || "",
+              executionVersion: promSnap.execution?.version || "",
+              executionHint: promSnap.execution?.clientHint || "",
+            })
+          : { consensus: null, execution: null };
         const alertsSnap = await alertManager.evaluateAndNotify({
           beacon: beaconSnap,
           prometheus: promSnap,

@@ -120,6 +120,9 @@ test("Grafana provisioning and Containerfiles uphold read-only Pockets sandbox r
   assert.doesNotMatch(composeYaml, /docker\.sock/i);
   assert.match(composeYaml, /mem_limit:\s*1g/);
   assert.match(composeYaml, /mem_limit:\s*512m/);
+  assert.match(composeYaml, /GF_AUTH_ANONYMOUS_ORG_ROLE:\s*"?Viewer"?/);
+  assert.doesNotMatch(composeYaml, /GF_AUTH_ANONYMOUS_ORG_ROLE:\s*"?Admin"?/i);
+  assert.doesNotMatch(composeYaml, /GF_SECURITY_ALLOW_EMBEDDING:\s*"?true"?/i);
 
   for (const rel of ["app/Containerfile", "prometheus/Containerfile", "grafana/Containerfile"]) {
     const cf = fs.readFileSync(path.join(ROOT, rel), "utf8");

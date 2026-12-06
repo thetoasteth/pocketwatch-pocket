@@ -1,11 +1,54 @@
-// Read-only Ethereum Beacon Node REST API client (standard /eth/v1/... endpoints).
+// Read-only Ethereum/Gnosis Beacon Node REST API client (standard /eth/v1/... endpoints).
 // Never accesses Keymanager API (5062) or Engine API (8551).
 
-const SECONDS_PER_SLOT = 12;
-const SLOTS_PER_EPOCH = 32;
+export const DEFAULT_CHAIN_SPEC = {
+  secondsPerSlot: 12,
+  slotsPerEpoch: 32,
+  epochsPerSyncCommitteePeriod: 256,
+  configName: "mainnet",
+  depositChainId: 1,
+  currencySymbol: "ETH",
+};
+
 const MAINNET_GENESIS_TIME = 1606824023;
 const DEFAULT_TIMEOUT_MS = 8000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+// Altair+ consensus protocol attestation reward weights (total attestation weight = 54)
+const TIMELY_SOURCE_WEIGHT = 14;
+const TIMELY_TARGET_WEIGHT = 26;
+const TIMELY_HEAD_WEIGHT = 14;
+const TOTAL_ATTESTATION_WEIGHT =
+  TIMELY_SOURCE_WEIGHT + TIMELY_TARGET_WEIGHT + TIMELY_HEAD_WEIGHT;
+
+function positiveInt(val, fallback) {
+  const n = Number(val);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+export function parseChainSpec(rawSpec = {}) {
+  const data = rawSpec && typeof rawSpec === "object" ? rawSpec : {};
+  const secondsPerSlot = positiveInt(data.SECONDS_PER_SLOT, DEFAULT_CHAIN_SPEC.secondsPerSlot);
+  const slotsPerEpoch = positiveInt(data.SLOTS_PER_EPOCH, DEFAULT_CHAIN_SPEC.slotsPerEpoch);
+  const epochsPerSyncCommitteePeriod = positiveInt(
+    data.EPOCHS_PER_SYNC_COMMITTEE_PERIOD,
+    DEFAULT_CHAIN_SPEC.epochsPerSyncCommitteePeriod,
+  );
+  const configName =
+    String(data.CONFIG_NAME || data.PRESET_BASE || DEFAULT_CHAIN_SPEC.configName).trim() ||
+    DEFAULT_CHAIN_SPEC.configName;
+  const depositChainId = positiveInt(data.DEPOSIT_CHAIN_ID, DEFAULT_CHAIN_SPEC.depositChainId);
+  const isGnosis =
+    depositChainId === 100 || depositChainId === 10200 || /gnosis|chiado/i.test(configName);
+  return {
+    secondsPerSlot,
+    slotsPerEpoch,
+    epochsPerSyncCommitteePeriod,
+    configName,
+    depositChainId,
+    currencySymbol: isGnosis ? "mGNO" : "ETH",
+  };
+}
 
 async function fetchBeacon(url, { method = "GET", body = null, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const controller = new AbortController();
@@ -22,7 +65,9 @@ async function fetchBeacon(url, { method = "GET", body = null, timeoutMs = DEFAU
       signal: controller.signal,
     });
     if (!res.ok) {
-      throw new Error(`Beacon API ${res.status} on ${new URL(url).pathname}`);
+      const err = new Error(`Beacon API ${res.status} on ${new URL(url).pathname}`);
+      err.status = res.status;
+      throw err;
     }
     const text = await res.text();
     if (Buffer.byteLength(text, "utf8") > MAX_RESPONSE_BYTES) {
@@ -34,21 +79,35 @@ async function fetchBeacon(url, { method = "GET", body = null, timeoutMs = DEFAU
   }
 }
 
-export function computeClockPosition(genesisTime = MAINNET_GENESIS_TIME, nowMs = Date.now()) {
+export function computeClockPosition(
+  genesisTime = MAINNET_GENESIS_TIME,
+  nowMs = Date.now(),
+  spec = DEFAULT_CHAIN_SPEC,
+) {
+  const secondsPerSlot = positiveInt(spec?.secondsPerSlot, DEFAULT_CHAIN_SPEC.secondsPerSlot);
+  const slotsPerEpoch = positiveInt(spec?.slotsPerEpoch, DEFAULT_CHAIN_SPEC.slotsPerEpoch);
+  const epochsPerSyncCommitteePeriod = positiveInt(
+    spec?.epochsPerSyncCommitteePeriod,
+    DEFAULT_CHAIN_SPEC.epochsPerSyncCommitteePeriod,
+  );
   const nowSec = Math.floor(nowMs / 1000);
   const elapsed = Math.max(0, nowSec - genesisTime);
-  const slot = Math.floor(elapsed / SECONDS_PER_SLOT);
-  const epoch = Math.floor(slot / SLOTS_PER_EPOCH);
-  const slotInEpoch = slot % SLOTS_PER_EPOCH;
-  const secondsIntoSlot = elapsed % SECONDS_PER_SLOT;
+  const slot = Math.floor(elapsed / secondsPerSlot);
+  const epoch = Math.floor(slot / slotsPerEpoch);
+  const slotInEpoch = slot % slotsPerEpoch;
+  const secondsIntoSlot = elapsed % secondsPerSlot;
   return {
     genesisTime,
     slot,
     epoch,
     slotInEpoch,
     secondsIntoSlot,
-    secondsPerSlot: SECONDS_PER_SLOT,
-    slotsPerEpoch: SLOTS_PER_EPOCH,
+    secondsPerSlot,
+    slotsPerEpoch,
+    epochsPerSyncCommitteePeriod,
+    configName: spec?.configName || DEFAULT_CHAIN_SPEC.configName,
+    depositChainId: spec?.depositChainId || DEFAULT_CHAIN_SPEC.depositChainId,
+    currencySymbol: spec?.currencySymbol || DEFAULT_CHAIN_SPEC.currencySymbol,
   };
 }
 
@@ -68,79 +127,170 @@ export function extractWithdrawalAddress(creds) {
   return null;
 }
 
+export function computeEpochEfficiency(row) {
+  if (!row || row.status === "missed") return 0;
+  if (Number.isFinite(row.idealRewardGwei) && row.idealRewardGwei > 0) {
+    const ratio = Math.max(0, Number(row.rewardGwei || 0)) / row.idealRewardGwei;
+    return Math.round(Math.min(1, ratio) * 1000) / 10;
+  }
+  if (Number.isFinite(row.efficiencyPct)) {
+    return Math.max(0, Math.min(100, Math.round(row.efficiencyPct * 10) / 10));
+  }
+  const weightSum =
+    (row.sourceHit ? TIMELY_SOURCE_WEIGHT : 0) +
+    (row.targetHit ? TIMELY_TARGET_WEIGHT : 0) +
+    (row.headHit ? TIMELY_HEAD_WEIGHT : 0);
+  return Math.round((weightSum / TOTAL_ATTESTATION_WEIGHT) * 1000) / 10;
+}
+
 export function computeEffectiveness(attestationHistory = []) {
   if (!attestationHistory.length) return null;
-  let scoreSum = 0;
+  let pctSum = 0;
   let count = 0;
   for (const row of attestationHistory) {
-    if (row.status === "missed") {
-      count += 1;
-      continue;
-    }
-    const hitScore =
-      (row.sourceHit ? 0.35 : 0) +
-      (row.targetHit ? 0.45 : 0) +
-      (row.headHit ? 0.2 : 0);
-    const delayPenalty = row.inclusionDelay && row.inclusionDelay > 1 ? 1 / row.inclusionDelay : 1;
-    scoreSum += hitScore * (0.5 + 0.5 * delayPenalty);
+    pctSum += computeEpochEfficiency(row);
     count += 1;
   }
   if (!count) return null;
-  return Math.round((scoreSum / count) * 1000) / 10;
+  return Math.round((pctSum / count) * 10) / 10;
 }
 
-export function computeRewardStats(balanceHistory = [], effectiveBalanceGwei = 32_000_000_000) {
+function sumWithdrawalsBetween(withdrawals, prev, curr) {
+  if (!withdrawals || withdrawals.length === 0) return 0;
+  const hasEpochs = Number.isFinite(prev.epoch) && Number.isFinite(curr.epoch);
+  let total = 0;
+  for (const w of withdrawals) {
+    const amount = Number(w.amountGwei || 0);
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    if (hasEpochs && Number.isFinite(w.epoch)) {
+      if (w.epoch > prev.epoch && w.epoch <= curr.epoch) {
+        total += amount;
+      }
+    } else {
+      const wTs = Date.parse(w.timestamp || "");
+      if (Number.isFinite(wTs) && wTs > prev.ts && wTs <= curr.ts) {
+        total += amount;
+      }
+    }
+  }
+  return total;
+}
+
+function computeWindowEarnings(balanceHistory, startIndex, effectiveBalanceGwei, withdrawals = []) {
+  let earnedGwei = 0;
+  let coveredHours = 0;
+
+  for (let i = startIndex + 1; i < balanceHistory.length; i += 1) {
+    const prev = balanceHistory[i - 1];
+    const curr = balanceHistory[i];
+    const dtHours = (Number(curr.ts) - Number(prev.ts)) / (3600 * 1000);
+    if (!Number.isFinite(dtHours) || dtHours <= 0) continue;
+
+    const diff = Number(curr.balanceGwei) - Number(prev.balanceGwei);
+    const sweptGwei = sumWithdrawalsBetween(withdrawals, prev, curr);
+    const floorGwei = Number(curr.effectiveGwei || effectiveBalanceGwei || 32_000_000_000);
+
+    if (sweptGwei > 0) {
+      earnedGwei += diff + sweptGwei;
+      coveredHours += dtHours;
+    } else if (
+      diff <= -500_000 &&
+      Number(prev.balanceGwei) > floorGwei &&
+      Number(curr.balanceGwei) >= floorGwei - 200_000
+    ) {
+      // Unobserved automatic withdrawal sweep back toward effective balance floor:
+      // exclude this step so sweeps don't distort reward deltas or APR.
+      continue;
+    } else {
+      earnedGwei += diff;
+      coveredHours += dtHours;
+    }
+  }
+
+  return { earnedGwei, coveredHours };
+}
+
+export function computeRewardStats(
+  balanceHistory = [],
+  effectiveBalanceGwei = 32_000_000_000,
+  withdrawals = [],
+) {
   if (balanceHistory.length < 2) {
     return { delta24hGwei: null, delta7dGwei: null, estimatedAprPct: null };
   }
   const latest = balanceHistory[balanceHistory.length - 1];
-  const now = latest.ts;
+  const oldest = balanceHistory[0];
+  const now = Number(latest.ts);
+  const spanMs = now - Number(oldest.ts);
 
-  const findNearest = (targetMs) => {
-    let best = balanceHistory[0];
-    let bestDiff = Math.abs(best.ts - targetMs);
-    for (const pt of balanceHistory) {
-      const diff = Math.abs(pt.ts - targetMs);
+  const HOUR_MS = 3600 * 1000;
+  const DAY_MS = 24 * HOUR_MS;
+  const WEEK_MS = 7 * DAY_MS;
+
+  const findWindowStartIndex = (windowMs, minSpanMs, maxToleranceMs) => {
+    if (spanMs < minSpanMs) return -1;
+    const targetMs = now - windowMs;
+    let bestIdx = 0;
+    let bestDiff = Math.abs(Number(balanceHistory[0].ts) - targetMs);
+    for (let i = 1; i < balanceHistory.length - 1; i += 1) {
+      const diff = Math.abs(Number(balanceHistory[i].ts) - targetMs);
       if (diff < bestDiff) {
-        best = pt;
+        bestIdx = i;
         bestDiff = diff;
       }
     }
-    return best;
+    return bestDiff <= maxToleranceMs ? bestIdx : -1;
   };
 
-  const dayAgo = findNearest(now - 24 * 3600 * 1000);
-  const weekAgo = findNearest(now - 7 * 24 * 3600 * 1000);
+  const dayStartIdx = findWindowStartIndex(DAY_MS, 18 * HOUR_MS, 6 * HOUR_MS);
+  const weekStartIdx = findWindowStartIndex(WEEK_MS, 6 * DAY_MS, 24 * HOUR_MS);
 
-  // Ignore negative jumps caused by automatic withdrawal sweeps when estimating APR
-  const rawDelta24h = latest.balanceGwei - dayAgo.balanceGwei;
-  const rawDelta7d = latest.balanceGwei - weekAgo.balanceGwei;
+  const delta24hGwei =
+    dayStartIdx >= 0
+      ? computeWindowEarnings(balanceHistory, dayStartIdx, effectiveBalanceGwei, withdrawals).earnedGwei
+      : null;
+  const delta7dGwei =
+    weekStartIdx >= 0
+      ? computeWindowEarnings(balanceHistory, weekStartIdx, effectiveBalanceGwei, withdrawals).earnedGwei
+      : null;
 
-  const elapsedHours = (latest.ts - balanceHistory[0].ts) / (3600 * 1000);
+  const fullWindow = computeWindowEarnings(balanceHistory, 0, effectiveBalanceGwei, withdrawals);
   let estimatedAprPct = null;
-  if (elapsedHours >= 0.5 && effectiveBalanceGwei > 0) {
-    const oldest = balanceHistory[0];
-    const positiveDelta = latest.balanceGwei - oldest.balanceGwei;
-    if (positiveDelta > 0) {
-      const annualized = (positiveDelta / effectiveBalanceGwei) * ((24 * 365) / elapsedHours) * 100;
-      if (annualized >= 0 && annualized < 25) {
-        estimatedAprPct = Math.round(annualized * 100) / 100;
-      }
+  if (fullWindow.coveredHours >= 0.5 && effectiveBalanceGwei > 0 && fullWindow.earnedGwei > 0) {
+    const annualized =
+      (fullWindow.earnedGwei / effectiveBalanceGwei) * ((24 * 365) / fullWindow.coveredHours) * 100;
+    if (annualized >= 0 && annualized < 25) {
+      estimatedAprPct = Math.round(annualized * 100) / 100;
     }
   }
 
   return {
-    delta24hGwei: rawDelta24h,
-    delta7dGwei: rawDelta7d,
+    delta24hGwei,
+    delta7dGwei,
     estimatedAprPct,
   };
 }
 
 export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
+  let cachedBaseUrl = null;
   let cachedGenesisTime = null;
+  let cachedSpec = null;
   let lastRewardsPollKey = null;
   let lastObservedHeadSlot = null;
+  let lastDutyEpoch = null;
   const lastObservedBalanceByIndex = new Map();
+
+  function resetCachesForUrl(baseUrl) {
+    if (baseUrl !== cachedBaseUrl) {
+      cachedBaseUrl = baseUrl;
+      cachedGenesisTime = null;
+      cachedSpec = null;
+      lastRewardsPollKey = null;
+      lastObservedHeadSlot = null;
+      lastDutyEpoch = null;
+      lastObservedBalanceByIndex.clear();
+    }
+  }
 
   async function fetchWatchedValidators(baseUrl, watched) {
     const batches = [];
@@ -169,13 +319,15 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
 
   async function collectSnapshot() {
     const baseUrl = store.getEffectiveBeaconUrl();
+    resetCachesForUrl(baseUrl);
+
     if (!baseUrl) {
       return {
         configured: false,
         connected: false,
         error: null,
         fetchedAt: new Date().toISOString(),
-        clock: computeClockPosition(MAINNET_GENESIS_TIME),
+        clock: computeClockPosition(MAINNET_GENESIS_TIME, Date.now(), DEFAULT_CHAIN_SPEC),
         node: null,
         finality: null,
         syncCommittee: { activeIndices: [], watchedInCommittee: [] },
@@ -186,7 +338,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
     }
 
     try {
-      const [syncingRes, versionRes, finalityRes, genesisRes] = await Promise.all([
+      const [syncingRes, versionRes, finalityRes, genesisRes, specRes] = await Promise.all([
         fetchImpl(`${baseUrl}/eth/v1/node/syncing`),
         fetchImpl(`${baseUrl}/eth/v1/node/version`).catch(() => ({ data: { version: null } })),
         fetchImpl(`${baseUrl}/eth/v1/beacon/states/head/finality_checkpoints`),
@@ -195,18 +347,27 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
           : fetchImpl(`${baseUrl}/eth/v1/beacon/genesis`).catch(() => ({
               data: { genesis_time: String(MAINNET_GENESIS_TIME) },
             })),
+        cachedSpec
+          ? Promise.resolve(null)
+          : fetchImpl(`${baseUrl}/eth/v1/config/spec`).catch(() => null),
       ]);
+
+      if (!cachedSpec && specRes?.data) {
+        cachedSpec = parseChainSpec(specRes.data);
+      }
+      const spec = cachedSpec || DEFAULT_CHAIN_SPEC;
 
       const genesisTime = Number(genesisRes?.data?.genesis_time || MAINNET_GENESIS_TIME);
       if (Number.isFinite(genesisTime) && genesisTime > 1_500_000_000) {
         cachedGenesisTime = genesisTime;
       }
 
-      const clock = computeClockPosition(cachedGenesisTime || MAINNET_GENESIS_TIME);
+      const effectiveGenesis = cachedGenesisTime || MAINNET_GENESIS_TIME;
+      const clock = computeClockPosition(effectiveGenesis, Date.now(), spec);
       const syncData = syncingRes?.data || {};
       const headSlot = Number(syncData.head_slot || 0);
       const syncDistance = Number(syncData.sync_distance || 0);
-      const currentEpoch = Math.floor(headSlot / SLOTS_PER_EPOCH);
+      const currentEpoch = Math.floor(headSlot / spec.slotsPerEpoch);
 
       const finalizedEpoch = Number(finalityRes?.data?.finalized?.epoch || 0);
       const justifiedEpoch = Number(finalityRes?.data?.current_justified?.epoch || 0);
@@ -217,14 +378,23 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
       let watchedInCommittee = [];
 
       if (watched.length > 0) {
-        const [rawValidators, syncCommRes, proposerRes] = await Promise.all([
+        const shouldCatchUpPrevEpoch =
+          currentEpoch > 0 && lastDutyEpoch !== null && lastDutyEpoch < currentEpoch - 1;
+
+        const [rawValidators, syncCommRes, proposerRes, prevProposerRes] = await Promise.all([
           fetchWatchedValidators(baseUrl, watched),
           fetchImpl(`${baseUrl}/eth/v1/beacon/states/head/sync_committees`).catch(() => null),
           fetchImpl(`${baseUrl}/eth/v1/validator/duties/proposer/${currentEpoch}`).catch(() => null),
+          shouldCatchUpPrevEpoch
+            ? fetchImpl(`${baseUrl}/eth/v1/validator/duties/proposer/${currentEpoch - 1}`).catch(
+                () => null,
+              )
+            : Promise.resolve(null),
         ]);
 
         const syncSet = new Set((syncCommRes?.data?.validators || []).map(String));
         const watchedIndices = [];
+        const effectiveBalanceByIndex = new Map();
         let balanceDropDetected = false;
 
         for (const item of rawValidators) {
@@ -232,6 +402,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
           watchedIndices.push(idx);
           const balanceGwei = Number(item.balance || 0);
           const effectiveBalanceGwei = Number(item.validator?.effective_balance || 0);
+          effectiveBalanceByIndex.set(idx, effectiveBalanceGwei);
           const prevBalance = lastObservedBalanceByIndex.get(idx);
           if (prevBalance !== undefined && prevBalance - balanceGwei >= 500_000) {
             balanceDropDetected = true;
@@ -256,25 +427,55 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
               `${baseUrl}/eth/v1/beacon/rewards/attestations/${targetRewardEpoch}`,
               { method: "POST", body: watchedIndices },
             );
+            const idealByEffective = new Map();
+            for (const ir of rewardRes?.data?.ideal_rewards || []) {
+              const effKey = String(ir.effective_balance ?? "");
+              const idealTotal =
+                Number(ir.source || 0) + Number(ir.target || 0) + Number(ir.head || 0);
+              if (effKey && idealTotal > 0) {
+                idealByEffective.set(effKey, idealTotal);
+              }
+            }
+
             const totalRewards = rewardRes?.data?.total_rewards || [];
             for (const row of totalRewards) {
+              const idx = String(row.validator_index);
               const source = Number(row.source || 0);
               const target = Number(row.target || 0);
               const head = Number(row.head || 0);
               const sourceHit = source > 0;
               const targetHit = target > 0;
               const headHit = head > 0;
-              const inclusionDelay = row.inactivity !== undefined && !sourceHit ? null : headHit ? 1 : 2;
-              const status = !sourceHit && !targetHit ? "missed" : headHit ? "optimal" : "suboptimal";
+              const rewardGwei = source + target + head;
+              const status =
+                !sourceHit && !targetHit
+                  ? "missed"
+                  : sourceHit && targetHit && headHit
+                    ? "optimal"
+                    : "suboptimal";
+              const effBal = effectiveBalanceByIndex.get(idx);
+              const idealRewardGwei =
+                effBal !== undefined && idealByEffective.has(String(effBal))
+                  ? idealByEffective.get(String(effBal))
+                  : null;
+              const efficiencyPct = computeEpochEfficiency({
+                status,
+                sourceHit,
+                targetHit,
+                headHit,
+                rewardGwei,
+                idealRewardGwei,
+              });
 
-              store.recordAttestationEpoch(String(row.validator_index), {
+              store.recordAttestationEpoch(idx, {
                 epoch: targetRewardEpoch,
                 status,
                 sourceHit,
                 targetHit,
                 headHit,
-                inclusionDelay,
-                rewardGwei: source + target + head,
+                rewardGwei,
+                idealRewardGwei,
+                efficiencyPct,
               });
             }
             lastRewardsPollKey = rewardsPollKey;
@@ -283,54 +484,105 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
           }
         }
 
+        const watchedSet = new Set(watchedIndices);
         const recordBlockWithdrawals = (blk, slot) => {
           const withdrawals = blk?.data?.message?.body?.execution_payload?.withdrawals || [];
           for (const w of withdrawals) {
             if (watchedSet.has(String(w.validator_index))) {
               store.recordWithdrawal({
                 slot,
-                epoch: Math.floor(slot / SLOTS_PER_EPOCH),
+                epoch: Math.floor(slot / spec.slotsPerEpoch),
                 validatorIndex: String(w.validator_index),
                 amountGwei: Number(w.amount || 0),
                 address: w.address || "",
                 timestamp: new Date(
-                  ((cachedGenesisTime || MAINNET_GENESIS_TIME) + slot * SECONDS_PER_SLOT) * 1000,
+                  (effectiveGenesis + slot * spec.secondsPerSlot) * 1000,
                 ).toISOString(),
               });
             }
           }
         };
 
-        // Check proposer duties in current epoch for watched validators
-        const watchedSet = new Set(watchedIndices);
+        // Check proposer duties in current epoch, any catch-up previous epoch, AND any
+        // previously scheduled duties whose slot has now been passed by headSlot (including
+        // last-slot-of-epoch proposals once the next epoch starts).
         const scannedBlockSlots = new Set();
-        const duties = (proposerRes?.data || []).filter((d) =>
-          watchedSet.has(String(d.validator_index)),
+        const existingProposals = store.getState().history.proposals;
+        const existingProposalByKey = new Map(
+          existingProposals.map((p) => [`${p.slot}:${p.validatorIndex}`, p]),
         );
-        for (const duty of duties) {
-          const slot = Number(duty.slot);
-          const idx = String(duty.validator_index);
-          let status = "scheduled";
-          if (slot <= headSlot) {
-            scannedBlockSlots.add(slot);
-            try {
-              const blk = await fetchImpl(`${baseUrl}/eth/v2/beacon/blocks/${slot}`);
-              status = blk?.data ? "proposed" : "missed";
-              recordBlockWithdrawals(blk, slot);
-            } catch {
-              status = "missed";
+
+        const candidateDuties = new Map();
+        const addDuty = (slot, validatorIndex) => {
+          const s = Number(slot);
+          const idx = String(validatorIndex);
+          if (!Number.isFinite(s) || !watchedSet.has(idx)) return;
+          candidateDuties.set(`${s}:${idx}`, {
+            slot: s,
+            epoch: Math.floor(s / spec.slotsPerEpoch),
+            validatorIndex: idx,
+          });
+        };
+
+        for (const d of proposerRes?.data || []) {
+          addDuty(d.slot, d.validator_index);
+        }
+        for (const d of prevProposerRes?.data || []) {
+          addDuty(d.slot, d.validator_index);
+        }
+        for (const p of existingProposals) {
+          if (p.status === "scheduled" && Number(p.slot) <= headSlot) {
+            const key = `${p.slot}:${p.validatorIndex}`;
+            if (!candidateDuties.has(key)) {
+              candidateDuties.set(key, {
+                slot: Number(p.slot),
+                epoch: Number.isFinite(p.epoch)
+                  ? p.epoch
+                  : Math.floor(Number(p.slot) / spec.slotsPerEpoch),
+                validatorIndex: String(p.validatorIndex),
+              });
             }
           }
+        }
+
+        for (const [key, duty] of candidateDuties) {
+          const existing = existingProposalByKey.get(key);
+          // Skip already-settled past proposals instead of re-fetching full blocks every poll
+          if (existing && (existing.status === "proposed" || existing.status === "missed")) {
+            continue;
+          }
+
+          let status = existing?.status || "scheduled";
+          if (duty.slot <= headSlot) {
+            scannedBlockSlots.add(duty.slot);
+            try {
+              const blk = await fetchImpl(`${baseUrl}/eth/v2/beacon/blocks/${duty.slot}`);
+              if (blk?.data) {
+                status = "proposed";
+                recordBlockWithdrawals(blk, duty.slot);
+              } else if (duty.slot < headSlot) {
+                status = "missed";
+              }
+            } catch (err) {
+              // Only HTTP 404 after headSlot has advanced past the slot confirms a missed block.
+              // Transient timeouts/5xx/network errors keep status="scheduled" so the next poll retries.
+              if (err?.status === 404 && duty.slot < headSlot) {
+                status = "missed";
+              }
+            }
+          }
+
           store.recordProposal({
-            slot,
-            epoch: currentEpoch,
-            validatorIndex: idx,
+            slot: duty.slot,
+            epoch: duty.epoch,
+            validatorIndex: duty.validatorIndex,
             status,
             timestamp: new Date(
-              ((cachedGenesisTime || MAINNET_GENESIS_TIME) + slot * SECONDS_PER_SLOT) * 1000,
+              (effectiveGenesis + duty.slot * spec.secondsPerSlot) * 1000,
             ).toISOString(),
           });
         }
+        lastDutyEpoch = currentEpoch;
 
         // If a watched validator balance dropped (typical automatic sweep), scan recent slots
         // to capture the exact on-chain withdrawal even when another validator proposed the block.
@@ -353,15 +605,23 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
         lastObservedHeadSlot = headSlot;
 
         const state = store.getState();
+        const withdrawalsByValidator = new Map();
+        for (const w of state.history.withdrawals || []) {
+          const wIdx = String(w.validatorIndex);
+          if (!withdrawalsByValidator.has(wIdx)) withdrawalsByValidator.set(wIdx, []);
+          withdrawalsByValidator.get(wIdx).push(w);
+        }
+
         validators = rawValidators.map((item) => {
           const idx = String(item.index);
           const balanceGwei = Number(item.balance || 0);
           const effectiveBalanceGwei = Number(item.validator?.effective_balance || 0);
           const attHistory = state.history.attestations[idx] || [];
           const balHistory = state.history.balances[idx] || [];
+          const valWithdrawals = withdrawalsByValidator.get(idx) || [];
           const recentAtt = attHistory.slice(-32);
           const effectivenessPct = computeEffectiveness(recentAtt);
-          const rewardStats = computeRewardStats(balHistory, effectiveBalanceGwei);
+          const rewardStats = computeRewardStats(balHistory, effectiveBalanceGwei, valWithdrawals);
 
           let consecutiveMisses = 0;
           for (let i = attHistory.length - 1; i >= 0; i -= 1) {
@@ -430,7 +690,11 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
         connected: false,
         error: err.message || "Unable to reach Beacon API",
         fetchedAt: new Date().toISOString(),
-        clock: computeClockPosition(cachedGenesisTime || MAINNET_GENESIS_TIME),
+        clock: computeClockPosition(
+          cachedGenesisTime || MAINNET_GENESIS_TIME,
+          Date.now(),
+          cachedSpec || DEFAULT_CHAIN_SPEC,
+        ),
         node: null,
         finality: null,
         syncCommittee: { watchedInCommittee: [] },

@@ -30,3 +30,4 @@ lines added since the last Update as that version's summary.
 - Align Execution and Consensus metric rows horizontally across side-by-side Node cards
 - Release PocketWatch v1.0.1
 - Point Pockets link in README to the Pockets GitHub repository
+- Harden alerting reliability, proposal tracking, 7d sweep-aware rewards, dynamic chain spec (Gnosis), and read-only Grafana Viewer mode

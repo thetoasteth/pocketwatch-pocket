@@ -1,10 +1,18 @@
 // Self-hosted alert evaluation and notification dispatcher (Discord, ntfy, Telegram, Webhook).
 
+const DEFAULT_NOTIFY_TIMEOUT_MS = 8000;
+
 const SEVERITY_COLORS = {
   critical: 0xef4444,
   warning: 0xf59e0b,
   info: 0x38bdf8,
   resolved: 0x22c55e,
+};
+
+const SEVERITY_RANK = {
+  info: 0,
+  warning: 1,
+  critical: 2,
 };
 
 const NTFY_PRIORITY = {
@@ -13,6 +21,35 @@ const NTFY_PRIORITY = {
   info: "default",
   resolved: "low",
 };
+
+const BEACON_RULES = new Set([
+  "missed_attestations",
+  "missed_proposal",
+  "sync_committee",
+  "node_syncing",
+  "finality_delay",
+]);
+
+const PROMETHEUS_RULES = new Set(["target_down", "low_peers", "high_disk"]);
+
+const RULE_ENABLE_FLAGS = {
+  node_unreachable: "nodeUnreachableEnabled",
+  missed_attestations: "missedAttestationsEnabled",
+  missed_proposal: "missedProposalEnabled",
+  sync_committee: "syncCommitteeEnabled",
+  node_syncing: "nodeSyncingEnabled",
+  finality_delay: "finalityDelayEnabled",
+  target_down: "targetDownEnabled",
+  low_peers: "lowPeersEnabled",
+  high_disk: "highDiskEnabled",
+  client_update: "clientUpdateEnabled",
+};
+
+function isRuleEnabled(rules, ruleName) {
+  const flag = RULE_ENABLE_FLAGS[ruleName];
+  if (!flag) return true;
+  return Boolean(rules?.[flag]);
+}
 
 function isDiscordWebhook(url) {
   try {
@@ -28,93 +65,182 @@ function isDiscordWebhook(url) {
   }
 }
 
-export async function dispatchNotification(channels, alert, { nodeLabel = "local-validator", fetchImpl = fetch } = {}) {
-  const deliveries = [];
+async function fetchWithTimeout(fetchImpl, url, options, timeoutMs = DEFAULT_NOTIFY_TIMEOUT_MS) {
+  const controller = new AbortController();
+  let timer = null;
+  let timeoutPromise = null;
+  if (timeoutMs > 0) {
+    timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error(`Notification request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+    });
+  }
+  try {
+    const reqPromise = Promise.resolve(fetchImpl(url, { ...options, signal: controller.signal }));
+    return timeoutPromise ? await Promise.race([reqPromise, timeoutPromise]) : await reqPromise;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function dispatchNotification(
+  channels,
+  alert,
+  { nodeLabel = "local-validator", fetchImpl = fetch, timeoutMs = DEFAULT_NOTIFY_TIMEOUT_MS } = {},
+) {
   const prefix = alert.severity === "resolved" ? "[RESOLVED]" : `[${alert.severity.toUpperCase()}]`;
   const headline = `PocketWatch (${nodeLabel}) ${prefix} ${alert.title}`;
+  const tasks = [];
 
   if (channels.webhookUrl) {
-    try {
-      const discord = isDiscordWebhook(channels.webhookUrl);
-      const body = discord
-        ? {
-            username: "PocketWatch",
-            embeds: [
-              {
-                title: `${prefix} ${alert.title}`,
-                description: alert.message,
-                color: SEVERITY_COLORS[alert.severity] || SEVERITY_COLORS.info,
-                footer: { text: `PocketWatch · ${nodeLabel}` },
+    tasks.push(
+      (async () => {
+        const discord = isDiscordWebhook(channels.webhookUrl);
+        try {
+          const body = discord
+            ? {
+                username: "PocketWatch",
+                embeds: [
+                  {
+                    title: `${prefix} ${alert.title}`,
+                    description: alert.message,
+                    color: SEVERITY_COLORS[alert.severity] || SEVERITY_COLORS.info,
+                    footer: { text: `PocketWatch · ${nodeLabel}` },
+                    timestamp: new Date().toISOString(),
+                  },
+                ],
+              }
+            : {
+                app: "pocketwatch",
+                node: nodeLabel,
+                rule: alert.rule,
+                severity: alert.severity,
+                title: alert.title,
+                message: alert.message,
                 timestamp: new Date().toISOString(),
-              },
-            ],
-          }
-        : {
-            app: "pocketwatch",
-            node: nodeLabel,
-            rule: alert.rule,
-            severity: alert.severity,
-            title: alert.title,
-            message: alert.message,
-            timestamp: new Date().toISOString(),
-          };
+              };
 
-      const res = await fetchImpl(channels.webhookUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      deliveries.push({
-        channel: discord ? "discord" : "webhook",
-        ok: res.ok,
-        status: res.status,
-      });
-    } catch (err) {
-      deliveries.push({ channel: "webhook", ok: false, error: err.message });
-    }
+          const res = await fetchWithTimeout(
+            fetchImpl,
+            channels.webhookUrl,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            },
+            timeoutMs,
+          );
+          return {
+            channel: discord ? "discord" : "webhook",
+            ok: Boolean(res?.ok),
+            status: res?.status,
+          };
+        } catch (err) {
+          return { channel: discord ? "discord" : "webhook", ok: false, error: err.message };
+        }
+      })(),
+    );
   }
 
   if (channels.ntfyUrl) {
-    try {
-      const res = await fetchImpl(channels.ntfyUrl, {
-        method: "POST",
-        headers: {
-          Title: headline,
-          Priority: NTFY_PRIORITY[alert.severity] || "default",
-          Tags: alert.severity === "resolved" ? "white_check_mark" : "rotating_light",
-          "Content-Type": "text/plain; charset=utf-8",
-        },
-        body: alert.message,
-      });
-      deliveries.push({ channel: "ntfy", ok: res.ok, status: res.status });
-    } catch (err) {
-      deliveries.push({ channel: "ntfy", ok: false, error: err.message });
-    }
+    tasks.push(
+      (async () => {
+        try {
+          const res = await fetchWithTimeout(
+            fetchImpl,
+            channels.ntfyUrl,
+            {
+              method: "POST",
+              headers: {
+                Title: headline,
+                Priority: NTFY_PRIORITY[alert.severity] || "default",
+                Tags: alert.severity === "resolved" ? "white_check_mark" : "rotating_light",
+                "Content-Type": "text/plain; charset=utf-8",
+              },
+              body: alert.message,
+            },
+            timeoutMs,
+          );
+          return { channel: "ntfy", ok: Boolean(res?.ok), status: res?.status };
+        } catch (err) {
+          return { channel: "ntfy", ok: false, error: err.message };
+        }
+      })(),
+    );
   }
 
   if (channels.telegramBotToken && channels.telegramChatId) {
-    try {
-      const tgUrl = `https://api.telegram.org/bot${channels.telegramBotToken}/sendMessage`;
-      const res = await fetchImpl(tgUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: channels.telegramChatId,
-          text: `${headline}\n\n${alert.message}`,
-          disable_web_page_preview: true,
-        }),
-      });
-      deliveries.push({ channel: "telegram", ok: res.ok, status: res.status });
-    } catch (err) {
-      deliveries.push({ channel: "telegram", ok: false, error: err.message });
-    }
+    tasks.push(
+      (async () => {
+        try {
+          const tgUrl = `https://api.telegram.org/bot${channels.telegramBotToken}/sendMessage`;
+          const res = await fetchWithTimeout(
+            fetchImpl,
+            tgUrl,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                chat_id: channels.telegramChatId,
+                text: `${headline}\n\n${alert.message}`,
+                disable_web_page_preview: true,
+              }),
+            },
+            timeoutMs,
+          );
+          return { channel: "telegram", ok: Boolean(res?.ok), status: res?.status };
+        } catch (err) {
+          return { channel: "telegram", ok: false, error: err.message };
+        }
+      })(),
+    );
   }
 
-  return deliveries;
+  return Promise.all(tasks);
 }
 
-export function evaluateAlertConditions({ rules, beacon, prometheus, updates }) {
+export function evaluateAlertConditions({
+  rules,
+  beacon,
+  prometheus,
+  updates,
+  sourceHealth = {},
+}) {
   const findings = [];
+  const unreachableThreshold = Math.max(1, Number(rules.nodeUnreachablePolls || 3));
+
+  // 0. Unreachable data sources (Beacon API / Prometheus)
+  if (rules.nodeUnreachableEnabled) {
+    const beaconFailures = Number(sourceHealth.beaconFailures || 0);
+    if (beacon?.configured && !beacon.connected && beaconFailures >= unreachableThreshold) {
+      findings.push({
+        key: "source:beacon_unreachable",
+        rule: "node_unreachable",
+        severity: "critical",
+        title: `Beacon Node API unreachable (${beaconFailures} consecutive polls)`,
+        message: `Unable to reach the configured Beacon API for ${beaconFailures} consecutive polls (${beacon.error || "connection failed"}). Check your validator host, consensus client, and network tunnel.`,
+      });
+    }
+
+    const prometheusFailures = Number(sourceHealth.prometheusFailures || 0);
+    if (
+      prometheus &&
+      prometheus.configured !== false &&
+      !prometheus.connected &&
+      prometheusFailures >= unreachableThreshold
+    ) {
+      findings.push({
+        key: "source:prometheus_unreachable",
+        rule: "node_unreachable",
+        severity: "critical",
+        title: `Prometheus metrics server unreachable (${prometheusFailures} consecutive polls)`,
+        message: `Unable to query Prometheus for ${prometheusFailures} consecutive polls (${prometheus.error || "connection failed"}). Scrape-target and host alerts are paused until Prometheus recovers.`,
+      });
+    }
+  }
 
   // 1. Consecutive missed attestations
   if (rules.missedAttestationsEnabled && beacon?.connected) {
@@ -150,16 +276,21 @@ export function evaluateAlertConditions({ rules, beacon, prometheus, updates }) 
 
   // 3. Sync committee assignment (informational high-priority alert!)
   if (rules.syncCommitteeEnabled && beacon?.connected) {
+    const epochsPerPeriod = Math.max(1, Number(beacon.clock?.epochsPerSyncCommitteePeriod || 256));
+    const secondsPerSlot = Math.max(1, Number(beacon.clock?.secondsPerSlot || 12));
+    const slotsPerEpoch = Math.max(1, Number(beacon.clock?.slotsPerEpoch || 32));
+    const periodHours = Math.max(1, Math.round((epochsPerPeriod * slotsPerEpoch * secondsPerSlot) / 3600));
     for (const idx of beacon.syncCommittee?.watchedInCommittee || []) {
-      const period = beacon.node?.currentEpoch
-        ? Math.floor(beacon.node.currentEpoch / 256)
-        : 0;
+      const period =
+        beacon.node?.currentEpoch !== undefined && beacon.node?.currentEpoch !== null
+          ? Math.floor(beacon.node.currentEpoch / epochsPerPeriod)
+          : 0;
       findings.push({
         key: `sync_committee:${idx}:${period}`,
         rule: "sync_committee",
         severity: "info",
         title: `Validator #${idx} is in the active Sync Committee`,
-        message: `Validator #${idx} is currently assigned to Sync Committee period ${period}. Avoid planned maintenance or reboots during this ~27h window.`,
+        message: `Validator #${idx} is currently assigned to Sync Committee period ${period}. Avoid planned maintenance or reboots during this ~${periodHours}h window.`,
       });
     }
   }
@@ -270,25 +401,64 @@ export function evaluateAlertConditions({ rules, beacon, prometheus, updates }) 
   return findings;
 }
 
-export function createAlertManager({ store, nodeLabel = "local-validator", fetchImpl = fetch } = {}) {
+export function createAlertManager({
+  store,
+  nodeLabel = "local-validator",
+  fetchImpl = fetch,
+  timeoutMs = DEFAULT_NOTIFY_TIMEOUT_MS,
+  nowImpl = () => Date.now(),
+} = {}) {
+  let beaconFailures = 0;
+  let prometheusFailures = 0;
+
   async function evaluateAndNotify({ beacon, prometheus, updates }) {
     const state = store.getState();
     const rules = state.rules;
     const channels = store.getEffectiveChannels();
-    const findings = evaluateAlertConditions({ rules, beacon, prometheus, updates });
 
-    const nowMs = Date.now();
+    if (beacon?.configured && !beacon.connected) {
+      beaconFailures += 1;
+    } else {
+      beaconFailures = 0;
+    }
+
+    if (prometheus && prometheus.configured !== false && !prometheus.connected) {
+      prometheusFailures += 1;
+    } else {
+      prometheusFailures = 0;
+    }
+
+    const findings = evaluateAlertConditions({
+      rules,
+      beacon,
+      prometheus,
+      updates,
+      sourceHealth: { beaconFailures, prometheusFailures },
+    });
+
+    const nowMs = nowImpl();
     const nowIso = new Date(nowMs).toISOString();
     const cooldownMs = (rules.cooldownMinutes || 30) * 60 * 1000;
     const findingKeys = new Set(findings.map((f) => f.key));
+    const pendingNotifications = [];
     let dirty = false;
 
     for (const finding of findings) {
       const existing = state.alerts.active[finding.key];
-      const shouldNotify =
-        !existing ||
-        existing.severity !== finding.severity ||
-        (!finding.notifyOnce && nowMs - Date.parse(existing.lastNotifiedAt || 0) >= cooldownMs);
+      const escalated =
+        Boolean(existing) &&
+        (SEVERITY_RANK[finding.severity] ?? 0) > (SEVERITY_RANK[existing.severity] ?? 0);
+
+      let shouldNotify = false;
+      if (!existing) {
+        shouldNotify = true;
+      } else if (escalated) {
+        shouldNotify = true;
+      } else if (!existing.acknowledged) {
+        shouldNotify =
+          existing.severity !== finding.severity ||
+          (!finding.notifyOnce && nowMs - Date.parse(existing.lastNotifiedAt || 0) >= cooldownMs);
+      }
 
       if (!existing) {
         state.alerts.active[finding.key] = {
@@ -308,6 +478,10 @@ export function createAlertManager({ store, nodeLabel = "local-validator", fetch
         existing.title = finding.title;
         existing.message = finding.message;
         existing.severity = finding.severity;
+        if (escalated) {
+          existing.acknowledged = false;
+          dirty = true;
+        }
         if (shouldNotify) {
           existing.lastNotifiedAt = nowIso;
           dirty = true;
@@ -315,13 +489,29 @@ export function createAlertManager({ store, nodeLabel = "local-validator", fetch
       }
 
       if (shouldNotify) {
-        await dispatchNotification(channels, finding, { nodeLabel, fetchImpl });
+        pendingNotifications.push(
+          dispatchNotification(channels, finding, { nodeLabel, fetchImpl, timeoutMs }),
+        );
       }
     }
 
+    // Never auto-resolve active alerts while their backing data source is unreachable;
+    // only resolve when the source is healthy (or unconfigured, or the rule was disabled).
+    const beaconUnavailable = Boolean(beacon && beacon.configured !== false && !beacon.connected);
+    const prometheusUnavailable = Boolean(
+      prometheus && prometheus.configured !== false && !prometheus.connected,
+    );
+
+    const shouldHoldResolution = (active) => {
+      if (!isRuleEnabled(rules, active.rule)) return false;
+      if (BEACON_RULES.has(active.rule) && beaconUnavailable) return true;
+      if (PROMETHEUS_RULES.has(active.rule) && prometheusUnavailable) return true;
+      return false;
+    };
+
     // Resolve cleared alerts
     for (const [key, active] of Object.entries(state.alerts.active)) {
-      if (!findingKeys.has(key)) {
+      if (!findingKeys.has(key) && !shouldHoldResolution(active)) {
         delete state.alerts.active[key];
         const resolvedEvent = {
           id: `${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
@@ -337,7 +527,9 @@ export function createAlertManager({ store, nodeLabel = "local-validator", fetch
         dirty = true;
 
         if (active.severity !== "info") {
-          await dispatchNotification(channels, resolvedEvent, { nodeLabel, fetchImpl });
+          pendingNotifications.push(
+            dispatchNotification(channels, resolvedEvent, { nodeLabel, fetchImpl, timeoutMs }),
+          );
         }
       }
     }
@@ -348,6 +540,10 @@ export function createAlertManager({ store, nodeLabel = "local-validator", fetch
 
     if (dirty) {
       store.save();
+    }
+
+    if (pendingNotifications.length > 0) {
+      await Promise.all(pendingNotifications);
     }
 
     return {
@@ -374,14 +570,18 @@ export function createAlertManager({ store, nodeLabel = "local-validator", fetch
       title: "Test Notification",
       message: "PocketWatch alert delivery is configured and working cleanly.",
     };
-    const deliveries = await dispatchNotification(channels, testEvent, { nodeLabel, fetchImpl });
+    const deliveries = await dispatchNotification(channels, testEvent, {
+      nodeLabel,
+      fetchImpl,
+      timeoutMs,
+    });
     const state = store.getState();
     state.alerts.incidents.unshift({
-      id: `${Date.now()}-test`,
+      id: `${nowImpl()}-test`,
       key: "test",
       ...testEvent,
       status: "test",
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(nowImpl()).toISOString(),
     });
     if (state.alerts.incidents.length > 200) state.alerts.incidents.length = 200;
     store.save();

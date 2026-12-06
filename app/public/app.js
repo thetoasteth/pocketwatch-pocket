@@ -31,15 +31,19 @@ function fmtNum(val, decimals = 0) {
   });
 }
 
+function getCurrencySymbol() {
+  return state.snapshot?.beacon?.clock?.currencySymbol || "ETH";
+}
+
 function fmtEth(val, decimals = 4) {
   if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
-  return `${Number(val).toFixed(decimals)} ETH`;
+  return `${Number(val).toFixed(decimals)} ${getCurrencySymbol()}`;
 }
 
 function fmtSignedEth(val) {
   if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
   const sign = val > 0 ? "+" : "";
-  return `${sign}${Number(val).toFixed(4)} ETH`;
+  return `${sign}${Number(val).toFixed(4)} ${getCurrencySymbol()}`;
 }
 
 function fmtBytes(bytes) {
@@ -164,6 +168,16 @@ function renderSparkline(points, { color = "#e5a93b", min = null, max = null } =
   `;
 }
 
+function computeEpochEfficiencyClient(a) {
+  if (!a || a.status === "missed") return 0;
+  if (Number.isFinite(Number(a.efficiencyPct))) return Number(a.efficiencyPct);
+  if (Number.isFinite(Number(a.idealRewardGwei)) && Number(a.idealRewardGwei) > 0) {
+    return Math.min(100, Math.max(0, (Number(a.rewardGwei || 0) / Number(a.idealRewardGwei)) * 100));
+  }
+  const w = (a.sourceHit ? 14 : 0) + (a.targetHit ? 26 : 0) + (a.headHit ? 14 : 0);
+  return (w / 54) * 100;
+}
+
 function renderAttestationRibbon(attestations = []) {
   if (!attestations.length) {
     return `<span class="card-sub">No epoch history yet</span>`;
@@ -171,9 +185,12 @@ function renderAttestationRibbon(attestations = []) {
   const cells = attestations
     .slice(-32)
     .map((a) => {
-      const tip = `Epoch ${a.epoch} · ${a.status.toUpperCase()} · Delay: ${
-        a.inclusionDelay ?? "missed"
-      } · Reward: ${fmtNum(a.rewardGwei)} Gwei`;
+      const votes =
+        a.status === "missed"
+          ? "missed"
+          : `${a.sourceHit ? "S✓" : "S✕"} ${a.targetHit ? "T✓" : "T✕"} ${a.headHit ? "H✓" : "H✕"}`;
+      const eff = computeEpochEfficiencyClient(a).toFixed(1);
+      const tip = `Epoch ${a.epoch} · ${a.status.toUpperCase()} (${eff}%) · ${votes} · Reward: ${fmtNum(a.rewardGwei)} Gwei`;
       return `<span class="tick ${esc(a.status)}" title="${esc(tip)}"></span>`;
     })
     .join("");
@@ -247,19 +264,22 @@ function updateTopBar(snap) {
 }
 
 function updateChronometerTick() {
-  const genesis = state.snapshot?.beacon?.clock?.genesisTime || 1606824023;
+  const clock = state.snapshot?.beacon?.clock;
+  const genesis = clock?.genesisTime || 1606824023;
+  const secondsPerSlot = Number(clock?.secondsPerSlot) > 0 ? Number(clock.secondsPerSlot) : 12;
+  const slotsPerEpoch = Number(clock?.slotsPerEpoch) > 0 ? Number(clock.slotsPerEpoch) : 32;
   const nowSec = Math.floor(Date.now() / 1000);
   const elapsed = Math.max(0, nowSec - genesis);
-  const slot = Math.floor(elapsed / 12);
-  const epoch = Math.floor(slot / 32);
-  const slotInEpoch = slot % 32;
-  const secInSlot = elapsed % 12;
+  const slot = Math.floor(elapsed / secondsPerSlot);
+  const epoch = Math.floor(slot / slotsPerEpoch);
+  const slotInEpoch = slot % slotsPerEpoch;
+  const secInSlot = elapsed % secondsPerSlot;
 
   $("#hdr-slot").textContent = fmtNum(slot);
   $("#hdr-epoch").textContent = fmtNum(epoch);
-  $("#hdr-slot-in-epoch").textContent = `${slotInEpoch}/32`;
-  $("#slot-bar").style.width = `${(((secInSlot + 1) / 12) * 100).toFixed(1)}%`;
-  $("#epoch-bar").style.width = `${(((slotInEpoch + 1) / 32) * 100).toFixed(1)}%`;
+  $("#hdr-slot-in-epoch").textContent = `${slotInEpoch}/${slotsPerEpoch}`;
+  $("#slot-bar").style.width = `${(((secInSlot + 1) / secondsPerSlot) * 100).toFixed(1)}%`;
+  $("#epoch-bar").style.width = `${(((slotInEpoch + 1) / slotsPerEpoch) * 100).toFixed(1)}%`;
 }
 
 const VIEW_TITLES = {
@@ -403,7 +423,7 @@ function renderCockpit(snap) {
 
     <section class="kpi-grid">
       <div class="card">
-        <div class="kpi-label">Fleet Effectiveness</div>
+        <div class="kpi-label">Fleet Efficiency</div>
         <div class="kpi-value">${avgEff !== null ? `${avgEff}%` : "—"}</div>
         <div class="kpi-foot">
           <span>${validators.length} watched validator${validators.length === 1 ? "" : "s"}</span>
@@ -475,7 +495,7 @@ function renderCockpit(snap) {
                     <th>Status</th>
                     <th>Balance / Eff.</th>
                     <th>Type</th>
-                    <th>Effectiveness</th>
+                    <th>Efficiency</th>
                     <th>Recent 32 Epochs</th>
                     <th>24h Delta</th>
                   </tr>
@@ -654,10 +674,10 @@ function renderValidatorDetailRegion(snap) {
             <div class="val-kpi">
               <div class="kpi-label">Balance</div>
               <div class="kpi-value val-kpi-value">${fmtEth(active.balanceEth, 4)}</div>
-              <div class="card-sub mono">Effective: ${fmtNum(active.effectiveBalanceEth)} ETH</div>
+              <div class="card-sub mono">Effective: ${fmtNum(active.effectiveBalanceEth)} ${esc(getCurrencySymbol())}</div>
             </div>
             <div class="val-kpi">
-              <div class="kpi-label">Effectiveness (32 ep)</div>
+              <div class="kpi-label">Attestation Efficiency (32 ep)</div>
               <div class="kpi-value val-kpi-value">${active.effectivenessPct !== null ? `${active.effectivenessPct.toFixed(1)}%` : "—"}</div>
               <div class="card-sub mono">Consecutive misses: ${active.consecutiveMisses}</div>
             </div>
@@ -692,7 +712,7 @@ function renderValidatorDetailRegion(snap) {
               ? `<div class="table-wrap">
                   <table>
                     <thead>
-                      <tr><th>Epoch</th><th>Outcome</th><th>Source</th><th>Target</th><th>Head</th><th>Delay</th><th>Reward</th></tr>
+                      <tr><th>Epoch</th><th>Outcome</th><th>Source</th><th>Target</th><th>Head</th><th>Efficiency</th><th>Reward</th></tr>
                     </thead>
                     <tbody>
                       ${[...active.attestations]
@@ -706,7 +726,7 @@ function renderValidatorDetailRegion(snap) {
                           <td>${a.sourceHit ? "✓" : "✕"}</td>
                           <td>${a.targetHit ? "✓" : "✕"}</td>
                           <td>${a.headHit ? "✓" : "✕"}</td>
-                          <td class="mono">${a.inclusionDelay ?? "—"}</td>
+                          <td class="mono">${computeEpochEfficiencyClient(a).toFixed(1)}%</td>
                           <td class="mono">${fmtNum(a.rewardGwei)} Gwei</td>
                         </tr>`,
                         )
@@ -1109,8 +1129,9 @@ function renderAlertsLive(snap) {
                   (a) => `
                 <div class="rule-row">
                   <div>
-                    <div style="display:flex;align-items:center;gap:8px;margin-bottom:3px">
+                    <div style="display:flex;align-items:center;gap:8px;margin-bottom:3px;flex-wrap:wrap">
                       ${severityPill(a.severity)}
+                      ${a.acknowledged ? `<span class="pill">Acknowledged</span>` : ""}
                       <strong>${esc(a.title)}</strong>
                     </div>
                     <div class="card-sub">${esc(a.message)}</div>
@@ -1171,6 +1192,10 @@ function renderAlerts(snap) {
         </div>
 
         <div class="rule-row">
+          <label class="rule-check"><input type="checkbox" name="nodeUnreachableEnabled" ${rules.nodeUnreachableEnabled ? "checked" : ""}/> Beacon / Prometheus unreachable (polls)</label>
+          <input class="rule-num" type="number" name="nodeUnreachablePolls" min="1" max="20" value="${esc(rules.nodeUnreachablePolls ?? 3)}" />
+        </div>
+        <div class="rule-row">
           <label class="rule-check"><input type="checkbox" name="missedAttestationsEnabled" ${rules.missedAttestationsEnabled ? "checked" : ""}/> Consecutive missed attestations</label>
           <input class="rule-num" type="number" name="missedAttestationsStreak" min="1" max="32" value="${esc(rules.missedAttestationsStreak ?? 2)}" />
         </div>
@@ -1206,8 +1231,8 @@ function renderAlerts(snap) {
           <input class="rule-num" type="number" name="maxFinalityGap" min="1" max="32" value="${esc(rules.maxFinalityGap ?? 2)}" />
         </div>
         <div class="rule-row">
-          <label class="rule-check"><input type="checkbox" name="clientUpdateEnabled" ${rules.clientUpdateEnabled ? "checked" : ""}/> Client software update available</label>
-          <span class="card-sub">Notify once / release</span>
+          <label class="rule-check"><input type="checkbox" name="clientUpdateEnabled" ${rules.clientUpdateEnabled ? "checked" : ""}/> Client software updates (GitHub check)</label>
+          <span class="card-sub">Opt-in · 1x/release</span>
         </div>
         <div class="rule-row">
           <span class="card-sub">Repeat cooldown (minutes)</span>
@@ -1573,6 +1598,8 @@ function bindViewHandlers() {
       submittedValues[key] = el.type === "checkbox" || el.type === "radio" ? el.checked : el.value;
     }
     const rules = {
+      nodeUnreachableEnabled: fd.get("nodeUnreachableEnabled") === "on",
+      nodeUnreachablePolls: Number(fd.get("nodeUnreachablePolls")),
       missedAttestationsEnabled: fd.get("missedAttestationsEnabled") === "on",
       missedAttestationsStreak: Number(fd.get("missedAttestationsStreak")),
       missedProposalEnabled: fd.get("missedProposalEnabled") === "on",

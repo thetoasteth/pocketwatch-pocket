@@ -20,9 +20,9 @@ PocketWatch is designed strictly for **read-only observability**:
 ## What's Included
 
 1. **PocketWatch Web Console & Alerting Engine (`app/`, entrypoint on port `8080`)**
-   - **Live Slot & Epoch Chronometer:** 12-second slot progress ring, current slot/epoch, and justified vs finalized epoch finality health.
-   - **Validator Watchlist & Attestation Ribbons:** Track validator indices or `0x` pubkeys (including Pectra `0x02` compounding validators) with 32-epoch attestation ribbons, inclusion delay & source/target/head vote ledgers, rolling effectiveness %, balance trajectory sparklines, 24h/7d delta, estimated APR, upcoming/historical block proposals, sync committee tracking, and observed withdrawal sweeps.
-   - **Self-Hosted Push Alerts:** Built-in alert rules with cooldowns, auto-resolution, incident log, and delivery to **Discord**, **ntfy**, **Telegram**, or **generic JSON webhooks** (consecutive missed attestations, missed proposals, sync committee assignments, scrape target down, beacon syncing / EL offline, low peers, high NVMe disk usage, and finality delay).
+   - **Live Slot & Epoch Chronometer:** Reads `/eth/v1/config/spec` automatically to adapt slot duration, slots per epoch, sync committee period, and balance units across Ethereum mainnet, testnets, and Gnosis Chain.
+   - **Validator Watchlist & Attestation Ribbons:** Track validator indices or `0x` pubkeys (including Pectra `0x02` compounding validators) with 32-epoch attestation ribbons, source/target/head vote ledgers, protocol-weighted attestation efficiency %, balance trajectory sparklines, 24h/7d delta, sweep-adjusted APR estimates, upcoming/historical block proposals, sync committee tracking, and observed withdrawal sweeps.
+   - **Self-Hosted Push Alerts:** Built-in alert rules with timeouts, cooldowns, silence-on-acknowledge, source-aware auto-resolution (active alerts stay active instead of falsely resolving if a data source goes offline), incident log, and delivery to **Discord**, **ntfy**, **Telegram**, or **generic JSON webhooks** (unreachable Beacon API / Prometheus, consecutive missed attestations, missed proposals, sync committee assignments, scrape target down, beacon syncing / EL offline, low peers, high NVMe disk usage, finality delay, and opt-in GitHub client update checks).
    - **Sample Preview Mode:** Toggle **Sample Preview** in the top bar to explore every view before connecting your live validator.
    - **Built-in `/grafana/` Proxy:** Jump straight into any pre-provisioned Grafana dashboard over the same Pockets URL and Tailscale Serve HTTPS session.
 
@@ -32,7 +32,7 @@ PocketWatch is designed strictly for **read-only observability**:
    - Bounded TSDB storage (`--storage.tsdb.retention.time=30d`, `--storage.tsdb.retention.size=2GB`).
 
 3. **Grafana (`grafana/grafana:11.6.0`, mounted at `/grafana/`)**
-   - Dark theme enabled, anonymous Admin access configured (Pockets handles auth and Tailscale Serve access), external telemetry disabled.
+   - Dark theme enabled, anonymous read-only Viewer access configured (embedding and external telemetry disabled; Pockets handles access and Tailscale Serve).
    - Pre-provisioned local Prometheus datasource (`http://prometheus:9090`) and four dashboards:
      1. **Overview & Setup** — Live scrape target status (`up`), headline node KPIs, scrape latency, and client setup reference.
      2. **Validator & Consensus Overview** — Sync status, head slot lag, finalized epoch, consensus peers, monitored validators, balances, attestations, block proposals, and memory.

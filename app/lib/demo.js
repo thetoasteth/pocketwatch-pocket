@@ -17,8 +17,9 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
         sourceHit: !missed,
         targetHit: !missed,
         headHit: !missed && !late,
-        inclusionDelay: missed ? null : late ? 2 : 1,
-        rewardGwei: missed ? -11400 : late ? 12800 : 15420,
+        idealRewardGwei: 15420,
+        efficiencyPct: missed ? 0 : late ? 74.1 : 100,
+        rewardGwei: missed ? -11400 : late ? 11420 : 15420,
       });
     }
     return out;
@@ -50,7 +51,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
       withdrawalType: { code: "0x01", label: "Execution Address" },
       withdrawalAddress: "0x71c7656ec7ab88b098defb751b7401b5f6d8976f",
       inSyncCommittee: true,
-      effectivenessPct: 99.6,
+      effectivenessPct: 99.2,
       consecutiveMisses: 0,
       attestations: makeAttestations([], [14]),
       balanceHistory: makeBalances(32.0391, 0.00012),
@@ -73,7 +74,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
       withdrawalType: { code: "0x01", label: "Execution Address" },
       withdrawalAddress: "0x71c7656ec7ab88b098defb751b7401b5f6d8976f",
       inSyncCommittee: false,
-      effectivenessPct: 96.4,
+      effectivenessPct: 95.3,
       consecutiveMisses: 0,
       attestations: makeAttestations([9], [4, 21]),
       balanceHistory: makeBalances(32.0167, 0.00011),
