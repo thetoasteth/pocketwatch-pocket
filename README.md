@@ -1,6 +1,6 @@
 # PocketWatch
 
-Read-only Ethereum solo-staking console and validator monitoring stack for [Pockets](https://runpockets.com). Combines a **desktop-first (mobile-friendly) PocketWatch web app** with **Prometheus** scraping, **pre-provisioned Grafana dashboards** (served seamlessly at `/grafana/`), and **self-hosted push alerts**.
+Read-only Ethereum solo-staking console and validator monitoring stack for [Pockets](https://github.com/runpockets/pockets). Combines a **desktop-first (mobile-friendly) PocketWatch web app** with **Prometheus** scraping, **pre-provisioned Grafana dashboards** (served seamlessly at `/grafana/`), and **self-hosted push alerts**.
 
 ## Read-Only Safety Guarantees
 

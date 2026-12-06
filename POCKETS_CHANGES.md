@@ -29,3 +29,4 @@ lines added since the last Update as that version's summary.
 - Add bottom breathing room to mobile tab bar and keep host metric rate segments together when wrapping
 - Align Execution and Consensus metric rows horizontally across side-by-side Node cards
 - Release PocketWatch v1.0.1
+- Point Pockets link in README to the Pockets GitHub repository
