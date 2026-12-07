@@ -79,3 +79,7 @@ runtimeVariables:
     kind: plain
     required: false
     purpose: Optional Telegram chat ID to receive validator alerts.
+  - name: HEARTBEAT_URL
+    kind: secret
+    required: false
+    purpose: Optional external dead-man's-switch heartbeat URL (e.g. Healthchecks.io or Uptime Kuma push URL) pinged periodically while PocketWatch is running.

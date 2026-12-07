@@ -757,3 +757,121 @@ export function createAlertManager({
     clearIncidents,
   };
 }
+
+export function createHeartbeatMonitor({
+  store,
+  fetchImpl = fetch,
+  timeoutMs = DEFAULT_NOTIFY_TIMEOUT_MS,
+  nowImpl = () => Date.now(),
+} = {}) {
+  let lastUrl = "";
+  let lastAttemptMs = 0;
+  let lastPingAt = null;
+  let lastOk = null;
+  let lastError = null;
+  let inFlight = null;
+
+  function getStatus() {
+    const channels = store.getEffectiveChannels();
+    const intervalMinutes = Math.max(1, Number(store.getState().rules?.heartbeatIntervalMinutes || 5));
+    const configured = Boolean(channels.heartbeatUrl);
+    if (!configured) {
+      return {
+        configured: false,
+        ok: null,
+        lastPingAt: null,
+        lastError: null,
+        intervalMinutes,
+      };
+    }
+    return {
+      configured: true,
+      ok: lastOk,
+      lastPingAt,
+      lastError,
+      intervalMinutes,
+    };
+  }
+
+  async function pingIfDue({ force = false } = {}) {
+    const channels = store.getEffectiveChannels();
+    const url = channels.heartbeatUrl;
+    const intervalMinutes = Math.max(1, Number(store.getState().rules?.heartbeatIntervalMinutes || 5));
+    if (!url) {
+      lastUrl = "";
+      lastAttemptMs = 0;
+      lastPingAt = null;
+      lastOk = null;
+      lastError = null;
+      return getStatus();
+    }
+
+    if (url !== lastUrl) {
+      lastUrl = url;
+      lastAttemptMs = 0;
+      lastOk = null;
+      lastError = null;
+    }
+
+    const nowMs = nowImpl();
+    const intervalMs = intervalMinutes * 60 * 1000;
+    const retryMs = Math.min(60 * 1000, intervalMs);
+    const dueMs = lastOk === false ? retryMs : intervalMs;
+
+    if (!force && lastAttemptMs > 0 && nowMs - lastAttemptMs < dueMs) {
+      return getStatus();
+    }
+
+    if (inFlight) return inFlight;
+
+    inFlight = (async () => {
+      const attemptMs = nowImpl();
+      lastAttemptMs = attemptMs;
+      try {
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          url,
+          {
+            method: "GET",
+            headers: {
+              "User-Agent": "PocketWatch-Validator-Monitor",
+            },
+          },
+          timeoutMs,
+        );
+        if (res && res.ok) {
+          lastOk = true;
+          lastPingAt = new Date(attemptMs).toISOString();
+          lastError = null;
+        } else {
+          lastOk = false;
+          lastError = res?.status ? `HTTP ${res.status}` : "Heartbeat request failed";
+        }
+      } catch (err) {
+        lastOk = false;
+        lastError = err?.message || "Heartbeat request failed";
+      } finally {
+        inFlight = null;
+      }
+      return getStatus();
+    })();
+
+    return inFlight;
+  }
+
+  async function sendTestPing() {
+    const channels = store.getEffectiveChannels();
+    if (!channels.heartbeatUrl) {
+      throw new Error(
+        "Configure a Dead-Man's-Switch Heartbeat URL (e.g. Healthchecks.io or Uptime Kuma) before testing",
+      );
+    }
+    return pingIfDue({ force: true });
+  }
+
+  return {
+    pingIfDue,
+    sendTestPing,
+    getStatus,
+  };
+}

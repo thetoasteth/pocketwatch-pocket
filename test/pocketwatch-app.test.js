@@ -18,6 +18,7 @@ import {
 import {
   evaluateAlertConditions,
   createAlertManager,
+  createHeartbeatMonitor,
   dispatchNotification,
 } from "../app/lib/alerts.js";
 import { createPrometheusClient } from "../app/lib/prometheus.js";
@@ -1712,5 +1713,178 @@ test("alert manager tracks delivery failures per channel, retries failed channel
     });
     // Only the [RESOLVED] notification for missed_attestations:42 fires (3 channels), NOT client_update
     assert.equal(calls.length, callsBeforeUpdate + 9);
+  });
+});
+
+test("dead-man's-switch heartbeat monitor pings on schedule, retries failures, and supports test endpoint", async () => {
+  await withTempDir(async (dir) => {
+    const store = createStore({
+      dataDir: dir,
+      env: { HEARTBEAT_URL: "https://hc-ping.com/secret-uuid-1234" },
+    });
+
+    // HEARTBEAT_URL from env is masked and never written into state.json
+    assert.equal(store.getEffectiveChannels().heartbeatUrl, "https://hc-ping.com/secret-uuid-1234");
+    assert.equal(store.getState().channels.heartbeatUrl, "");
+    const safe = store.getSafeSettingsView();
+    assert.equal(safe.channels.heartbeatConfigured, true);
+    assert.ok(!safe.channels.heartbeatPreview.includes("secret-uuid-1234"));
+
+    let fakeNow = Date.parse("2026-12-08T01:00:00Z");
+    let failPing = false;
+    const pings = [];
+
+    const hb = createHeartbeatMonitor({
+      store,
+      nowImpl: () => fakeNow,
+      fetchImpl: async (url, opts) => {
+        pings.push({ url, method: opts.method, ts: fakeNow });
+        if (failPing) return { ok: false, status: 503 };
+        return { ok: true, status: 200 };
+      },
+    });
+
+    // 1. First poll pings immediately
+    const s1 = await hb.pingIfDue();
+    assert.equal(pings.length, 1);
+    assert.equal(pings[0].method, "GET");
+    assert.equal(s1.configured, true);
+    assert.equal(s1.ok, true);
+    assert.equal(s1.lastError, null);
+    assert.ok(s1.lastPingAt);
+
+    // 2. Within default 5-minute interval -> skipped
+    fakeNow += 2 * 60 * 1000;
+    await hb.pingIfDue();
+    assert.equal(pings.length, 1);
+
+    // 3. After 5 minutes -> pings again; simulate failure
+    failPing = true;
+    fakeNow += 3 * 60 * 1000;
+    const sFail = await hb.pingIfDue();
+    assert.equal(pings.length, 2);
+    assert.equal(sFail.ok, false);
+    assert.match(sFail.lastError, /HTTP 503/);
+
+    // 4. Retries after 60s backoff instead of waiting full 5 minutes
+    fakeNow += 30 * 1000;
+    await hb.pingIfDue();
+    assert.equal(pings.length, 2);
+
+    failPing = false;
+    fakeNow += 30 * 1000;
+    const sRec = await hb.pingIfDue();
+    assert.equal(pings.length, 3);
+    assert.equal(sRec.ok, true);
+    assert.equal(sRec.lastError, null);
+
+    // 5. Changing heartbeat URL triggers an immediate ping on next poll
+    store.updateSettings({ channels: { heartbeatUrl: "https://uptime.local/api/push/newtoken" } });
+    fakeNow += 15 * 1000;
+    await hb.pingIfDue();
+    assert.equal(pings.length, 4);
+    assert.equal(pings[3].url, "https://uptime.local/api/push/newtoken");
+
+    // 6. HTTP endpoint POST /api/heartbeat/test forces a ping and snapshot exposes snapshotAt
+    const app = createApp({
+      dataDir: dir,
+      pollIntervalMs: 0,
+      env: { HEARTBEAT_URL: "https://hc-ping.com/http-test-uuid" },
+      fetchImpl: async (url) => {
+        if (String(url).includes("hc-ping.com") || String(url).includes("uptime.local")) {
+          return { ok: true, status: 200 };
+        }
+        throw new Error("no beacon");
+      },
+    });
+    const refreshed = await app.refresh();
+    assert.ok(refreshed.snapshotAt);
+    assert.equal(refreshed.heartbeat.ok, true);
+
+    const testRes = await invokeApp(app, {
+      method: "POST",
+      url: "/api/heartbeat/test",
+      headers: { origin: "http://localhost:8080" },
+    });
+    assert.equal(testRes.status, 200);
+    assert.equal(testRes.json().ok, true);
+    assert.equal(testRes.json().heartbeat.ok, true);
+  });
+});
+
+test("validator grouping persists across reloads and works via HTTP API", async () => {
+  await withTempDir(async (dir) => {
+    const app = createApp({
+      dataDir: dir,
+      pollIntervalMs: 0,
+      env: {},
+    });
+
+    // Batch add with a group
+    const addRes = await invokeApp(app, {
+      method: "POST",
+      url: "/api/validators",
+      headers: {
+        origin: "http://localhost:8080",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ validators: "101, 102", group: "  Home   NUC  " }),
+    });
+    assert.equal(addRes.status, 200);
+    const added = addRes.json();
+    assert.deepEqual(added.validators, ["101", "102"]);
+    assert.deepEqual(added.validatorGroups, { 101: "Home NUC", 102: "Home NUC" });
+
+    // Reassign validator 102 to a new group
+    const moveRes = await invokeApp(app, {
+      method: "PUT",
+      url: "/api/validators/102/group",
+      headers: {
+        origin: "http://localhost:8080",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ group: "Pectra 0x02" }),
+    });
+    assert.equal(moveRes.status, 200);
+    assert.equal(moveRes.json().group, "Pectra 0x02");
+    assert.deepEqual(moveRes.json().validatorGroups, { 101: "Home NUC", 102: "Pectra 0x02" });
+
+    // Reject overly long group names
+    const badRes = await invokeApp(app, {
+      method: "PUT",
+      url: "/api/validators/102/group",
+      headers: {
+        origin: "http://localhost:8080",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ group: "x".repeat(45) }),
+    });
+    assert.equal(badRes.status, 400);
+
+    // Clearing group removes entry; deleting validator cleans up its group too
+    const clearRes = await invokeApp(app, {
+      method: "PUT",
+      url: "/api/validators/101/group",
+      headers: {
+        origin: "http://localhost:8080",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ group: "" }),
+    });
+    assert.equal(clearRes.status, 200);
+    assert.deepEqual(clearRes.json().validatorGroups, { 102: "Pectra 0x02" });
+
+    // Reload from disk preserves validatorGroups
+    const reloaded = createStore({ dataDir: dir, env: {} });
+    assert.equal(reloaded.getValidatorGroup("102"), "Pectra 0x02");
+    assert.equal(reloaded.getValidatorGroup("101"), "");
+
+    const delRes = await invokeApp(app, {
+      method: "DELETE",
+      url: "/api/validators/102",
+      headers: { origin: "http://localhost:8080" },
+    });
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(delRes.json().validatorGroups, {});
   });
 });

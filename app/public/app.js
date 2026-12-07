@@ -4,7 +4,10 @@ const state = {
   view: "cockpit",
   sampleMode: false,
   selectedValidator: null,
+  selectedGroup: "all",
   snapshot: null,
+  lastSnapshotReceivedAt: null,
+  connectionError: null,
 };
 
 const formDrafts = createFormDraftStore();
@@ -276,6 +279,145 @@ function updateTopBar(snap) {
   alertCountEl.classList.toggle("hidden", unackedCount === 0);
 }
 
+function fmtElapsedShort(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (min < 60) return remSec > 0 ? `${min}m ${remSec}s` : `${min}m`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`;
+}
+
+function updateStaleBanner() {
+  const banner = $("#stale-banner");
+  const chainStats = $(".chain-stats");
+  if (!banner) return;
+
+  if (state.sampleMode || !state.snapshot) {
+    banner.classList.add("hidden");
+    banner.classList.remove("crit");
+    chainStats?.classList.remove("is-stale");
+    return;
+  }
+
+  const now = Date.now();
+  const pollMs = Number(state.snapshot.pollIntervalMs || 15000);
+  const staleThresholdMs = Math.max(90 * 1000, pollMs * 5);
+  const clientAgeMs = state.lastSnapshotReceivedAt ? now - state.lastSnapshotReceivedAt : 0;
+  const backendTs = state.snapshot.snapshotAt ? Date.parse(state.snapshot.snapshotAt) : NaN;
+  const backendAgeMs = Number.isFinite(backendTs) ? Math.max(0, now - backendTs) : 0;
+
+  if (state.connectionError || (state.lastSnapshotReceivedAt && clientAgeMs > 60 * 1000)) {
+    const ageNote = state.lastSnapshotReceivedAt
+      ? `Last update ${fmtElapsedShort(clientAgeMs)} ago`
+      : "No response yet";
+    const errNote = state.connectionError ? ` · ${state.connectionError}` : "";
+    banner.className = "stale-bar crit";
+    banner.innerHTML = `
+      <div>
+        <strong>Connection to PocketWatch lost — displayed data may be stale.</strong>
+        <span class="mono">(${esc(ageNote)}${esc(errNote)})</span>
+      </div>
+      <button class="btn btn-sm" id="btn-retry-stale" type="button">Retry Now</button>
+    `;
+    $("#btn-retry-stale")?.addEventListener("click", () => loadSnapshot(true));
+    chainStats?.classList.add("is-stale");
+    return;
+  }
+
+  if (Number.isFinite(backendTs) && backendAgeMs > staleThresholdMs) {
+    banner.className = "stale-bar";
+    banner.innerHTML = `
+      <div>
+        <strong>Telemetry refresh is stale.</strong>
+        Backend last completed a poll <span class="mono">${esc(fmtElapsedShort(backendAgeMs))} ago</span>.
+      </div>
+      <button class="btn btn-sm" id="btn-retry-stale" type="button">Refresh Now</button>
+    `;
+    $("#btn-retry-stale")?.addEventListener("click", () => loadSnapshot(true));
+    chainStats?.classList.add("is-stale");
+    return;
+  }
+
+  banner.classList.add("hidden");
+  banner.classList.remove("crit");
+  chainStats?.classList.remove("is-stale");
+}
+
+function getAllGroupNames(snap) {
+  const names = new Set();
+  for (const v of snap?.beacon?.validators || []) {
+    if (v.group) names.add(v.group);
+  }
+  for (const g of Object.values(snap?.settings?.validatorGroups || {})) {
+    if (g) names.add(g);
+  }
+  return [...names].sort((a, b) => a.localeCompare(b));
+}
+
+function getValidatorGroupCounts(validators = []) {
+  const counts = new Map();
+  let ungrouped = 0;
+  for (const v of validators) {
+    if (v.group) {
+      counts.set(v.group, (counts.get(v.group) || 0) + 1);
+    } else {
+      ungrouped += 1;
+    }
+  }
+  return { counts, ungrouped };
+}
+
+function filterValidatorsByGroup(validators = [], selectedGroup = "all") {
+  if (!selectedGroup || selectedGroup === "all") return validators;
+  if (selectedGroup === "__ungrouped__") return validators.filter((v) => !v.group);
+  return validators.filter((v) => v.group === selectedGroup);
+}
+
+function renderGroupFilterBar(validators = [], { showSummary = false } = {}) {
+  const { counts, ungrouped } = getValidatorGroupCounts(validators);
+  if (counts.size === 0) return "";
+
+  const groups = [...counts.keys()].sort((a, b) => a.localeCompare(b));
+  const validSelections = new Set(["all", ...groups, ...(ungrouped > 0 ? ["__ungrouped__"] : [])]);
+  if (!validSelections.has(state.selectedGroup)) {
+    state.selectedGroup = "all";
+  }
+
+  const filtered = filterValidatorsByGroup(validators, state.selectedGroup);
+  let summaryHtml = "";
+  if (showSummary && state.selectedGroup !== "all" && filtered.length > 0) {
+    const bal = filtered.reduce((acc, v) => acc + (v.balanceEth || 0), 0);
+    const effs = filtered.map((v) => v.effectivenessPct).filter((x) => x !== null);
+    const avg = effs.length ? `${(effs.reduce((a, b) => a + b, 0) / effs.length).toFixed(1)}% eff` : "—";
+    const d24 = filtered.some((v) => v.delta24hEth !== null)
+      ? fmtSignedEth(filtered.reduce((acc, v) => acc + (v.delta24hEth || 0), 0))
+      : "—";
+    summaryHtml = `<div class="group-summary mono">${filtered.length} val · ${fmtEth(bal, 4)} · ${avg} · 24h ${d24}</div>`;
+  }
+
+  return `
+    <div class="group-filter-row">
+      <div class="group-chips" role="group" aria-label="Filter validators by group">
+        <button type="button" class="group-chip ${state.selectedGroup === "all" ? "active" : ""}" data-filter-group="all">All (${validators.length})</button>
+        ${groups
+          .map(
+            (g) =>
+              `<button type="button" class="group-chip ${state.selectedGroup === g ? "active" : ""}" data-filter-group="${esc(g)}">${esc(g)} (${counts.get(g)})</button>`,
+          )
+          .join("")}
+        ${
+          ungrouped > 0
+            ? `<button type="button" class="group-chip ${state.selectedGroup === "__ungrouped__" ? "active" : ""}" data-filter-group="__ungrouped__">Ungrouped (${ungrouped})</button>`
+            : ""
+        }
+      </div>
+      ${summaryHtml}
+    </div>`;
+}
+
 function updateChronometerTick() {
   const clock = state.snapshot?.beacon?.clock;
   const genesis = clock?.genesisTime || 1606824023;
@@ -293,6 +435,7 @@ function updateChronometerTick() {
   $("#hdr-slot-in-epoch").textContent = `${slotInEpoch}/${slotsPerEpoch}`;
   $("#slot-bar").style.width = `${(((secInSlot + 1) / secondsPerSlot) * 100).toFixed(1)}%`;
   $("#epoch-bar").style.width = `${(((slotInEpoch + 1) / slotsPerEpoch) * 100).toFixed(1)}%`;
+  updateStaleBanner();
 }
 
 const VIEW_TITLES = {
@@ -510,7 +653,8 @@ function renderCockpit(snap) {
       </div>
       ${
         validators.length
-          ? `<div class="table-wrap">
+          ? `${renderGroupFilterBar(validators, { showSummary: true })}
+            <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
@@ -524,12 +668,13 @@ function renderCockpit(snap) {
                   </tr>
                 </thead>
                 <tbody>
-                  ${validators
+                  ${filterValidatorsByGroup(validators, state.selectedGroup)
                     .map(
                       (v) => `
                     <tr class="clickable" data-select-val="${esc(v.index)}">
                       <td class="mono">
                         <strong>#${esc(v.index)}</strong>
+                        ${v.group ? `<span class="pill group-pill" style="margin-left:6px">${esc(v.group)}</span>` : ""}
                         ${v.inSyncCommittee ? `<span class="pill sky" style="margin-left:6px">Sync</span>` : ""}
                       </td>
                       <td>${statusPill(v.status)}</td>
@@ -624,28 +769,36 @@ function renderCockpit(snap) {
 
 function renderValidatorWatchlistPills(snap) {
   const watchlist = snap.settings?.validators || [];
+  const groups = snap.settings?.validatorGroups || {};
   if (!watchlist.length) return "";
   return `<div class="val-watchlist-pills">
     ${watchlist
-      .map(
-        (id) => `
+      .map((id) => {
+        const g = groups[id] || "";
+        return `
       <span class="pill mono">
-        ${esc(id.startsWith("0x") ? shortHex(id) : `#${id}`)}
+        ${esc(id.startsWith("0x") ? shortHex(id) : `#${id}`)}${g ? ` <span class="card-sub">· ${esc(g)}</span>` : ""}
         <button type="button" class="pill-remove" data-remove-val="${esc(id)}" title="Remove" aria-label="Remove ${esc(id)}">×</button>
-      </span>`,
-      )
+      </span>`;
+      })
       .join("")}
   </div>`;
 }
 
 function renderValidatorDetailRegion(snap) {
-  const validators = snap.beacon?.validators || [];
+  const allValidators = snap.beacon?.validators || [];
   const withdrawals = snap.beacon?.withdrawals || [];
+  const groupBar = renderGroupFilterBar(allValidators);
+  const validators = filterValidatorsByGroup(allValidators, state.selectedGroup);
 
   if (!state.selectedValidator && validators.length > 0) {
     state.selectedValidator = validators[0].index;
   }
-  const active = validators.find((v) => v.index === state.selectedValidator) || validators[0] || null;
+  const active =
+    validators.find((v) => v.index === state.selectedValidator) ||
+    validators[0] ||
+    allValidators[0] ||
+    null;
 
   if (!active) {
     return `<div class="card"><div class="card-sub">Add a validator above and configure your read-only Beacon API URL in <strong>Setup</strong> (or enable <strong>Sample Preview</strong>) to inspect per-validator metrics.</div></div>`;
@@ -654,8 +807,9 @@ function renderValidatorDetailRegion(snap) {
   const validatorWithdrawals = withdrawals.filter(
     (w) => String(w.validatorIndex) === String(active.index),
   );
+  const existingGroups = getAllGroupNames(snap);
 
-  return `<div class="split-view">
+  return `${groupBar}<div class="split-view">
       <div class="card val-picker-card">
         <div class="card-header">
           <h2 class="card-title">Tracked (${validators.length})</h2>
@@ -669,6 +823,7 @@ function renderValidatorDetailRegion(snap) {
                 <strong class="mono">#${esc(v.index)}</strong>
                 ${statusPill(v.status)}
               </div>
+              ${v.group ? `<div class="card-sub" style="text-align:left;margin-top:2px">${esc(v.group)}</div>` : ""}
               <div class="val-card-top val-card-meta mono">
                 <span>${fmtEth(v.balanceEth, 4)}</span>
                 <span>${v.effectivenessPct !== null ? `${v.effectivenessPct.toFixed(1)}%` : "—"}</span>
@@ -687,6 +842,7 @@ function renderValidatorDetailRegion(snap) {
               <div class="card-sub mono val-pubkey">${esc(shortHex(active.pubkey, 16, 12))}</div>
             </div>
             <div class="val-badges">
+              ${active.group ? `<span class="pill group-pill">${esc(active.group)}</span>` : ""}
               ${statusPill(active.status)}
               ${active.inSyncCommittee ? `<span class="pill sky">In Sync Committee</span>` : ""}
               <span class="pill gold">${esc(active.withdrawalType?.label || "—")}</span>
@@ -723,6 +879,15 @@ function renderValidatorDetailRegion(snap) {
             <div class="card-sub">Withdrawal address: <span class="mono">${esc(shortHex(active.withdrawalAddress, 12, 8))}</span></div>
             <div class="card-sub">Activation epoch: <span class="mono">${esc(active.activationEpoch || "—")}</span></div>
           </div>
+          <form class="val-group-editor" id="form-val-group" data-val-index="${esc(active.index)}" data-val-pubkey="${esc(active.pubkey || "")}">
+            <span class="card-sub">Group:</span>
+            <input type="text" id="input-val-group" list="val-group-options" maxlength="40" value="${esc(active.group || "")}" placeholder="e.g. Home NUC" />
+            <button class="btn btn-sm" type="submit">Save Group</button>
+            ${active.group ? `<button class="btn btn-sm btn-subtle" type="button" id="btn-clear-val-group">Clear</button>` : ""}
+          </form>
+          <datalist id="val-group-options">
+            ${existingGroups.map((g) => `<option value="${esc(g)}"></option>`).join("")}
+          </datalist>
         </div>
 
         <div class="card">
@@ -783,6 +948,7 @@ function renderValidatorDetailRegion(snap) {
 }
 
 function renderValidators(snap) {
+  const existingGroups = getAllGroupNames(snap);
   return `
     <section class="card">
       <div class="card-header">
@@ -794,6 +960,12 @@ function renderValidators(snap) {
       <form id="form-add-val" class="form-row val-add-form">
         <div class="field">
           <input type="text" id="input-add-val" placeholder="e.g. 482910, 482911, 482912 or 0x... pubkeys" required />
+        </div>
+        <div class="field val-group-field">
+          <input type="text" id="input-add-val-group" list="val-add-group-options" maxlength="40" placeholder="Group (optional)" />
+          <datalist id="val-add-group-options">
+            ${existingGroups.map((g) => `<option value="${esc(g)}"></option>`).join("")}
+          </datalist>
         </div>
         <button class="btn btn-gold" type="submit">Add Validators</button>
       </form>
@@ -1148,6 +1320,18 @@ function renderChannelBadge(configured, preview) {
     : `<span class="pill green">Configured</span>`;
 }
 
+function renderHeartbeatBadge(channels = {}, heartbeat = {}) {
+  if (!channels.heartbeatConfigured && !heartbeat?.configured) return "";
+  if (heartbeat?.ok === true && heartbeat.lastPingAt) {
+    const age = fmtElapsedShort(Math.max(0, Date.now() - Date.parse(heartbeat.lastPingAt)));
+    return `<span class="pill green" title="Last heartbeat succeeded (${esc(channels.heartbeatPreview || "")})">Healthy · ${esc(age)} ago</span>`;
+  }
+  if (heartbeat?.ok === false) {
+    return `<span class="pill red" title="${esc(heartbeat.lastError || "Heartbeat failed")}">Failed (${esc(heartbeat.lastError || "error")})</span>`;
+  }
+  return renderChannelBadge(true, channels.heartbeatPreview);
+}
+
 function renderAlertsLive(snap) {
   const active = snap.alerts?.active || [];
   const unackedCount = active.filter((a) => !a.acknowledged).length;
@@ -1283,6 +1467,10 @@ function renderAlerts(snap) {
           <span class="card-sub">Repeat cooldown (minutes)</span>
           <input class="rule-num" type="number" name="cooldownMinutes" min="1" max="1440" value="${esc(rules.cooldownMinutes ?? 30)}" />
         </div>
+        <div class="rule-row">
+          <span class="card-sub">Heartbeat ping interval (minutes)</span>
+          <input class="rule-num" type="number" name="heartbeatIntervalMinutes" min="1" max="1440" value="${esc(rules.heartbeatIntervalMinutes ?? 5)}" />
+        </div>
       </form>
 
       <form class="card" id="form-channels">
@@ -1294,7 +1482,7 @@ function renderAlerts(snap) {
           </div>
         </div>
         <div class="card-sub" style="margin-bottom:12px">
-          Prefer Pockets secret <code>Runtime variables</code> (<code>ALERT_WEBHOOK_URL</code>, <code>NTFY_URL</code>, <code>TELEGRAM_BOT_TOKEN</code>) to keep credentials out of <code>/data/state.json</code> backups. Values entered here are saved in <code>/data/state.json</code> and masked in the UI.
+          Prefer Pockets secret <code>Runtime variables</code> (<code>ALERT_WEBHOOK_URL</code>, <code>NTFY_URL</code>, <code>TELEGRAM_BOT_TOKEN</code>, <code>HEARTBEAT_URL</code>) to keep credentials out of <code>/data/state.json</code> backups. Values entered here are saved in <code>/data/state.json</code> and masked in the UI.
         </div>
 
         <div style="display:flex;flex-direction:column;gap:12px">
@@ -1315,6 +1503,14 @@ function renderAlerts(snap) {
               <label>Telegram Chat ID</label>
               <input type="text" name="telegramChatId" value="${esc(channels.telegramChatId || "")}" placeholder="-1001234567890" />
             </div>
+          </div>
+          <div class="field">
+            <label>Dead-Man's-Switch Heartbeat URL <span id="badge-heartbeat">${renderHeartbeatBadge(channels, snap.heartbeat)}</span></label>
+            <div class="form-row">
+              <input type="url" name="heartbeatUrl" placeholder="https://hc-ping.com/... or Uptime Kuma push URL" autocomplete="off" />
+              <button class="btn btn-sm" type="button" id="btn-test-heartbeat">Ping Now</button>
+            </div>
+            <div class="card-sub" style="margin-top:4px">Pinged periodically while PocketWatch is alive so an external monitor alerts you if this host goes offline.</div>
           </div>
         </div>
       </form>
@@ -1400,13 +1596,17 @@ function updateValidatorsInPlace(snap) {
   const pillsEl = $("#val-watchlist-pills");
   const detailEl = $("#val-detail-region");
   if (!pillsEl || !detailEl) return false;
-  const prevList = detailEl.querySelector(".val-list");
-  const prevScrollLeft = prevList ? prevList.scrollLeft : 0;
   pillsEl.innerHTML = renderValidatorWatchlistPills(snap);
-  detailEl.innerHTML = renderValidatorDetailRegion(snap);
-  const nextList = detailEl.querySelector(".val-list");
-  if (nextList && prevScrollLeft > 0) {
-    nextList.scrollLeft = prevScrollLeft;
+  const editingGroup =
+    detailEl.contains(document.activeElement) && document.activeElement?.id === "input-val-group";
+  if (!editingGroup) {
+    const prevList = detailEl.querySelector(".val-list");
+    const prevScrollLeft = prevList ? prevList.scrollLeft : 0;
+    detailEl.innerHTML = renderValidatorDetailRegion(snap);
+    const nextList = detailEl.querySelector(".val-list");
+    if (nextList && prevScrollLeft > 0) {
+      nextList.scrollLeft = prevScrollLeft;
+    }
   }
   bindValidatorDynamicHandlers();
   return true;
@@ -1422,9 +1622,11 @@ function updateAlertsInPlace(snap) {
   const webhookBadge = $("#badge-webhook");
   const ntfyBadge = $("#badge-ntfy");
   const telegramBadge = $("#badge-telegram");
+  const heartbeatBadge = $("#badge-heartbeat");
   if (webhookBadge) webhookBadge.innerHTML = renderChannelBadge(channels.webhookConfigured, channels.webhookPreview);
   if (ntfyBadge) ntfyBadge.innerHTML = renderChannelBadge(channels.ntfyConfigured, channels.ntfyPreview);
   if (telegramBadge) telegramBadge.innerHTML = renderChannelBadge(channels.telegramConfigured);
+  if (heartbeatBadge) heartbeatBadge.innerHTML = renderHeartbeatBadge(channels, snap.heartbeat);
 
   formDrafts.syncFormValues($("#form-rules"), snap.settings?.rules || {}, {
     activeElement: document.activeElement,
@@ -1434,7 +1636,7 @@ function updateAlertsInPlace(snap) {
     { telegramChatId: channels.telegramChatId || "" },
     {
       activeElement: document.activeElement,
-      skipKeys: ["webhookUrl", "ntfyUrl", "telegramBotToken"],
+      skipKeys: ["webhookUrl", "ntfyUrl", "telegramBotToken", "heartbeatUrl"],
     },
   );
   return true;
@@ -1454,6 +1656,7 @@ function updateSetupInPlace(snap) {
 function render() {
   if (!state.snapshot) return;
   updateTopBar(state.snapshot);
+  updateStaleBanner();
 
   const main = $("#main-content");
   if (main.dataset.renderedView === state.view) {
@@ -1483,13 +1686,63 @@ function setView(view) {
   render();
 }
 
+function bindGroupFilterHandlers(scope = document) {
+  scope.querySelectorAll("[data-filter-group]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedGroup = btn.dataset.filterGroup || "all";
+      render();
+    });
+  });
+}
+
 function bindValidatorDynamicHandlers() {
+  const detailRegion = $("#val-detail-region");
+  if (detailRegion) bindGroupFilterHandlers(detailRegion);
+
   $$("#val-detail-region [data-pick-val]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.selectedValidator = btn.dataset.pickVal;
       render();
       scrollSelectedValidatorIntoView();
     });
+  });
+
+  const saveGroup = async (index, pubkey, nextGroup) => {
+    try {
+      if (state.sampleMode) {
+        const v = (state.snapshot?.beacon?.validators || []).find((x) => String(x.index) === String(index));
+        if (v) v.group = nextGroup;
+        render();
+        showToast(nextGroup ? `Assigned to group "${nextGroup}"` : "Group cleared");
+        return;
+      }
+      const res = await api(`/api/validators/${encodeURIComponent(index)}/group`, {
+        method: "PUT",
+        body: JSON.stringify({ group: nextGroup, pubkey }),
+      });
+      if (state.snapshot?.settings && res.validatorGroups) {
+        state.snapshot.settings.validatorGroups = res.validatorGroups;
+      }
+      const v = (state.snapshot?.beacon?.validators || []).find((x) => String(x.index) === String(index));
+      if (v) v.group = res.group || "";
+      render();
+      showToast(res.group ? `Assigned to group "${res.group}"` : "Group cleared");
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+
+  $("#form-val-group")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const input = $("#input-val-group");
+    await saveGroup(form.dataset.valIndex, form.dataset.valPubkey || "", input.value.trim());
+  });
+
+  $("#btn-clear-val-group")?.addEventListener("click", async () => {
+    const form = $("#form-val-group");
+    if (!form) return;
+    await saveGroup(form.dataset.valIndex, form.dataset.valPubkey || "", "");
   });
 
   $$("#val-watchlist-pills [data-remove-val]").forEach((btn) => {
@@ -1500,6 +1753,7 @@ function bindValidatorDynamicHandlers() {
         });
         if (state.snapshot?.settings && Array.isArray(res.validators)) {
           state.snapshot.settings.validators = res.validators;
+          if (res.validatorGroups) state.snapshot.settings.validatorGroups = res.validatorGroups;
           render();
         }
         showToast("Validator removed");
@@ -1558,6 +1812,10 @@ function bindViewHandlers() {
     btn.addEventListener("click", () => setView(btn.dataset.nav));
   });
 
+  if (state.view !== "validators") {
+    bindGroupFilterHandlers($("#main-content"));
+  }
+
   $("#btn-ack-banner")?.addEventListener("click", acknowledgeAlerts);
 
   $("#btn-enable-sample")?.addEventListener("click", () => {
@@ -1599,18 +1857,25 @@ function bindViewHandlers() {
   $("#form-add-val")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = $("#input-add-val");
+    const groupInput = $("#input-add-val-group");
     const submittedValue = input.value;
+    const submittedGroup = groupInput ? groupInput.value.trim() : "";
     try {
       const res = await api("/api/validators", {
         method: "POST",
-        body: JSON.stringify({ validators: submittedValue.trim() }),
+        body: JSON.stringify({
+          validators: submittedValue.trim(),
+          ...(submittedGroup ? { group: submittedGroup } : {}),
+        }),
       });
       if (input.value === submittedValue) {
         input.value = "";
+        if (groupInput) groupInput.value = "";
         formDrafts.clearForm("form-add-val");
       }
       if (state.snapshot?.settings && Array.isArray(res.validators)) {
         state.snapshot.settings.validators = res.validators;
+        if (res.validatorGroups) state.snapshot.settings.validatorGroups = res.validatorGroups;
         render();
       }
       const addedCount = Array.isArray(res.added) ? res.added.length : 1;
@@ -1690,6 +1955,7 @@ function bindViewHandlers() {
       maxFinalityGap: Number(fd.get("maxFinalityGap")),
       clientUpdateEnabled: fd.get("clientUpdateEnabled") === "on",
       cooldownMinutes: Number(fd.get("cooldownMinutes")),
+      heartbeatIntervalMinutes: Number(fd.get("heartbeatIntervalMinutes")),
     };
     try {
       const updated = await api("/api/settings", { method: "PUT", body: JSON.stringify({ rules }) });
@@ -1730,10 +1996,12 @@ function bindViewHandlers() {
     const ntfyUrl = String(fd.get("ntfyUrl") || "").trim();
     const telegramBotToken = String(fd.get("telegramBotToken") || "").trim();
     const telegramChatId = String(fd.get("telegramChatId") || "").trim();
+    const heartbeatUrl = String(fd.get("heartbeatUrl") || "").trim();
 
     if (webhookUrl) channels.webhookUrl = webhookUrl;
     if (ntfyUrl) channels.ntfyUrl = ntfyUrl;
     if (telegramBotToken) channels.telegramBotToken = telegramBotToken;
+    if (heartbeatUrl) channels.heartbeatUrl = heartbeatUrl;
     channels.telegramChatId = telegramChatId;
 
     const submittedRaw = {
@@ -1741,12 +2009,13 @@ function bindViewHandlers() {
       ntfyUrl: form.elements.ntfyUrl?.value ?? "",
       telegramBotToken: form.elements.telegramBotToken?.value ?? "",
       telegramChatId: form.elements.telegramChatId?.value ?? "",
+      heartbeatUrl: form.elements.heartbeatUrl?.value ?? "",
     };
 
     try {
       const updated = await api("/api/settings", { method: "PUT", body: JSON.stringify({ channels }) });
       formDrafts.clearForm("form-channels");
-      for (const name of ["webhookUrl", "ntfyUrl", "telegramBotToken"]) {
+      for (const name of ["webhookUrl", "ntfyUrl", "telegramBotToken", "heartbeatUrl"]) {
         const input = form.elements[name];
         if (!input) continue;
         if (input.value === submittedRaw[name]) {
@@ -1781,6 +2050,24 @@ function bindViewHandlers() {
       showToast(err.message);
     }
   });
+
+  $("#btn-test-heartbeat")?.addEventListener("click", async () => {
+    try {
+      if (state.sampleMode) {
+        showToast("Sample preview: heartbeat ping simulated");
+        return;
+      }
+      const res = await api("/api/heartbeat/test", { method: "POST" });
+      if (res.ok) {
+        showToast("Heartbeat ping succeeded");
+      } else {
+        showToast(`Heartbeat ping failed (${res.heartbeat?.lastError || "error"})`);
+      }
+      await loadSnapshot();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 }
 
 async function loadSnapshot(forceRefresh = false, { background = false } = {}) {
@@ -1796,9 +2083,13 @@ async function loadSnapshot(forceRefresh = false, { background = false } = {}) {
     }
     if (reqId !== latestSnapshotReq) return;
     state.snapshot = nextSnapshot;
+    state.lastSnapshotReceivedAt = Date.now();
+    state.connectionError = null;
     render();
   } catch (err) {
     if (reqId === latestSnapshotReq) {
+      state.connectionError = err.message || "Unable to reach PocketWatch";
+      updateStaleBanner();
       showToast(err.message);
     }
   } finally {

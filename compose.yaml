@@ -21,6 +21,7 @@ services:
       NTFY_URL: "${NTFY_URL:-}"
       TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
       TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+      HEARTBEAT_URL: "${HEARTBEAT_URL:-}"
     volumes:
       - pocketwatch-data:/data
     expose:

@@ -693,6 +693,10 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
           return {
             index: idx,
             pubkey: item.validator?.pubkey || "",
+            group:
+              typeof store.getValidatorGroup === "function"
+                ? store.getValidatorGroup(idx, item.validator?.pubkey || "")
+                : "",
             status: item.status || "unknown",
             balanceEth: balanceGwei / 1e9,
             balanceGwei,

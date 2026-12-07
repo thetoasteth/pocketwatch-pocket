@@ -9,7 +9,7 @@ Read-only Ethereum solo-staking console and validator monitoring stack for [Pock
 PocketWatch is designed strictly for **read-only observability**:
 
 - **No validator keys, no keystores, no signing:** PocketWatch only reads Prometheus `/metrics` endpoints and standard read-only Beacon Node REST API endpoints (`/eth/v1/...`).
-- **Zero slashing risk:** Nothing in this stack can sign attestations, propose blocks, change fee recipients, or alter validator state.
+- **No access to validator signing keys or signing operations:** Nothing in this stack can access keystores, sign attestations, propose blocks, change fee recipients, or alter validator state.
 - **No privileged containers or host mounts:** All three services run as non-root users inside an isolated Compose network with bounded memory and TSDB retention (`30d` / `2GB`).
 - **No built-in login — relies on Pockets and Tailscale for access control:** PocketWatch does not include its own authentication layer. Pockets serves PocketWatch (and its `/grafana/` subpath proxy) over local loopback and optional private Tailscale Serve HTTPS with no public ports exposed. Do **not** expose PocketWatch (`8080`) directly to a public network or untrusted LAN without an authenticating reverse proxy.
 
@@ -21,8 +21,8 @@ PocketWatch is designed strictly for **read-only observability**:
 
 1. **PocketWatch Web Console & Alerting Engine (`app/`, entrypoint on port `8080`)**
    - **Live Slot & Epoch Chronometer:** Reads `/eth/v1/config/spec` automatically to adapt slot duration, slots per epoch, sync committee period, and balance units across Ethereum mainnet, testnets, and Gnosis Chain.
-   - **Validator Watchlist & Attestation Ribbons:** Track validator indices or `0x` pubkeys (including Pectra `0x02` compounding validators) with 32-epoch attestation ribbons, source/target/head vote ledgers, protocol-weighted attestation efficiency %, balance trajectory sparklines, 24h/7d delta, sweep-adjusted APR estimates, upcoming/historical block proposals, sync committee tracking, and observed withdrawal sweeps.
-   - **Self-Hosted Push Alerts:** Built-in alert rules with timeouts, cooldowns, silence-on-acknowledge, source-aware auto-resolution (active alerts stay active instead of falsely resolving if a data source goes offline), incident log, and delivery to **Discord**, **ntfy**, **Telegram**, or **generic JSON webhooks** (unreachable Beacon API / Prometheus, consecutive missed attestations, missed proposals, sync committee assignments, scrape target down, beacon syncing / EL offline, low peers, high NVMe disk usage, finality delay, and GitHub client update checks).
+   - **Validator Watchlist, Grouping & Attestation Ribbons:** Track validator indices or `0x` pubkeys (including Pectra `0x02` compounding validators) organized into optional custom groups with per-group filtering and summaries, 32-epoch attestation ribbons (inactivity-leak aware), source/target/head vote ledgers, protocol-weighted attestation efficiency %, balance trajectory sparklines, 24h/7d delta, sweep-adjusted APR estimates, upcoming/historical block proposals, sync committee tracking, and observed withdrawal sweeps.
+   - **Self-Hosted Push Alerts & Dead-Man's-Switch Heartbeat:** Built-in alert rules with timeouts, per-channel retry on delivery failures, cooldowns, silence-on-acknowledge, source-aware auto-resolution (active alerts stay active instead of falsely resolving if a data source goes offline), incident log, delivery to **Discord**, **ntfy**, **Telegram**, or **generic JSON webhooks**, explicit stale-data/disconnected UI warnings, and an optional external **dead-man's-switch heartbeat** (`HEARTBEAT_URL` for Healthchecks.io, Uptime Kuma, etc.) so you are notified if PocketWatch itself goes offline.
    - **Sample Preview Mode:** Toggle **Sample Preview** in the top bar to explore every view before connecting your live validator.
    - **Built-in `/grafana/` Proxy:** Jump straight into any pre-provisioned Grafana dashboard over the same Pockets URL and Tailscale Serve HTTPS session.
 
@@ -60,6 +60,7 @@ PocketWatch is designed strictly for **read-only observability**:
 | `NTFY_URL` | secret | No | *(editable in UI)* | `https://ntfy.sh/your-private-topic` |
 | `TELEGRAM_BOT_TOKEN` | secret | No | *(editable in UI)* | `123456:ABC-DEF...` |
 | `TELEGRAM_CHAT_ID` | plain | No | *(editable in UI)* | `-1001234567890` |
+| `HEARTBEAT_URL` | secret | No | *(editable in UI)* | `https://hc-ping.com/<uuid>` |
 
 ## Enabling Read-Only Metrics & Beacon API by Client
 
@@ -104,7 +105,7 @@ Replace `<NODE_IP>` with your validator's **Tailscale IP** (e.g. `100.64.0.10`) 
 | `prometheus` | `1g` | `prometheus-data` (`/prometheus`) | `exclude` (ephemeral TSDB capped at 30d / 2GB) |
 | `grafana` | `512m` | `grafana-data` (`/var/lib/grafana`) | `auto` (preserves custom panels & preferences) |
 
-> **Alert Secrets & Backups:** Webhook URLs, ntfy topic URLs, and Telegram bot tokens entered in the PocketWatch web UI are saved in plain text inside `/data/state.json`, which is included in automatic `pocketwatch-data` backups. If you prefer to keep alert credentials out of volume backups, configure them via Pockets secret **Runtime variables** (`ALERT_WEBHOOK_URL`, `NTFY_URL`, `TELEGRAM_BOT_TOKEN`) instead.
+> **Alert Secrets & Backups:** Webhook URLs, ntfy topic URLs, Telegram bot tokens, and heartbeat URLs entered in the PocketWatch web UI are saved in plain text inside `/data/state.json`, which is included in automatic `pocketwatch-data` backups. If you prefer to keep alert credentials out of volume backups, configure them via Pockets secret **Runtime variables** (`ALERT_WEBHOOK_URL`, `NTFY_URL`, `TELEGRAM_BOT_TOKEN`, `HEARTBEAT_URL`) instead.
 
 ## Verification & Development
 

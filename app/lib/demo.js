@@ -38,6 +38,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
   const validators = [
     {
       index: "482910",
+      group: "Home NUC",
       pubkey:
         "0x8a1f3c9d02b5e71a9c4f8812d0ab31c49f8b2d56e7a1c4f9b03211e5d6a4c8f10b2e3a4d5c6f7a8b9c0d1e2f3a4b5c6d",
       status: "active_ongoing",
@@ -61,6 +62,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
     },
     {
       index: "619402",
+      group: "Home NUC",
       pubkey:
         "0x9b4d7e12a3c8f501e6b9204d7c1a5f8e3b2d9a0c4e6f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b",
       status: "active_ongoing",
@@ -84,6 +86,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
     },
     {
       index: "1108455",
+      group: "Pectra 0x02",
       pubkey:
         "0xa3c2e1f09876543210fedcba9876543210abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
       status: "active_ongoing",
@@ -116,6 +119,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
 
   return {
     sample: true,
+    snapshotAt: new Date(now).toISOString(),
     nodeLabel,
     beacon: {
       configured: true,
@@ -306,6 +310,13 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
           timestamp: new Date(now - 19 * 3600 * 1000).toISOString(),
         },
       ],
+    },
+    heartbeat: {
+      configured: true,
+      ok: true,
+      lastPingAt: new Date(now - 90 * 1000).toISOString(),
+      lastError: null,
+      intervalMinutes: 5,
     },
     updates: {
       consensus: {

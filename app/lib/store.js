@@ -19,11 +19,13 @@ export const DEFAULT_ALERT_RULES = {
   maxFinalityGap: 2,
   clientUpdateEnabled: true,
   cooldownMinutes: 30,
+  heartbeatIntervalMinutes: 5,
 };
 
 export const DEFAULT_STATE = {
   version: 1,
   validators: [],
+  validatorGroups: {},
   beaconApiUrl: "",
   rules: { ...DEFAULT_ALERT_RULES },
   channels: {
@@ -31,6 +33,7 @@ export const DEFAULT_STATE = {
     ntfyUrl: "",
     telegramBotToken: "",
     telegramChatId: "",
+    heartbeatUrl: "",
   },
   history: {
     // Per validator index -> array of recent epoch attestation records (newest last, max 64)
@@ -49,6 +52,18 @@ export const DEFAULT_STATE = {
     incidents: [],
   },
 };
+
+export function normalizeGroupName(raw) {
+  const cleaned = String(raw ?? "")
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.length > 40) {
+    throw new Error("Group name must be 40 characters or fewer");
+  }
+  return cleaned;
+}
 
 export function normalizeValidatorId(raw) {
   const value = String(raw || "").trim();
@@ -129,9 +144,24 @@ export function createStore({ dataDir, env = process.env }) {
     const savedValidators = parseValidatorList(loaded.validators || []);
     const mergedValidators = savedValidators.length > 0 ? savedValidators : envValidators;
 
+    const savedGroups = {};
+    if (loaded.validatorGroups && typeof loaded.validatorGroups === "object") {
+      for (const [rawId, rawGroup] of Object.entries(loaded.validatorGroups)) {
+        const id = normalizeValidatorId(rawId);
+        if (!id) continue;
+        try {
+          const g = normalizeGroupName(rawGroup);
+          if (g) savedGroups[id] = g;
+        } catch {
+          // Ignore invalid persisted group names
+        }
+      }
+    }
+
     const merged = {
       version: 1,
       validators: mergedValidators,
+      validatorGroups: savedGroups,
       beaconApiUrl: typeof loaded.beaconApiUrl === "string" ? loaded.beaconApiUrl : "",
       rules: { ...DEFAULT_ALERT_RULES, ...(loaded.rules || {}) },
       channels: {
@@ -139,6 +169,7 @@ export function createStore({ dataDir, env = process.env }) {
         ntfyUrl: loaded.channels?.ntfyUrl || "",
         telegramBotToken: loaded.channels?.telegramBotToken || "",
         telegramChatId: loaded.channels?.telegramChatId || "",
+        heartbeatUrl: loaded.channels?.heartbeatUrl || "",
       },
       history: {
         attestations: loaded.history?.attestations || {},
@@ -181,11 +212,13 @@ export function createStore({ dataDir, env = process.env }) {
     const envNtfy = String(env.NTFY_URL || "").trim();
     const envTgToken = String(env.TELEGRAM_BOT_TOKEN || "").trim();
     const envTgChat = String(env.TELEGRAM_CHAT_ID || "").trim();
+    const envHeartbeat = String(env.HEARTBEAT_URL || "").trim();
     return {
       webhookUrl: state.channels.webhookUrl || envWebhook,
       ntfyUrl: state.channels.ntfyUrl || envNtfy,
       telegramBotToken: state.channels.telegramBotToken || envTgToken,
       telegramChatId: state.channels.telegramChatId || envTgChat,
+      heartbeatUrl: state.channels.heartbeatUrl || envHeartbeat,
     };
   }
 
@@ -195,6 +228,7 @@ export function createStore({ dataDir, env = process.env }) {
       beaconApiUrl: getEffectiveBeaconUrl(),
       beaconApiFromEnv: Boolean(!state.beaconApiUrl && env.BEACON_API_URL),
       validators: [...state.validators],
+      validatorGroups: { ...state.validatorGroups },
       rules: { ...state.rules },
       channels: {
         webhookConfigured: Boolean(effective.webhookUrl),
@@ -203,6 +237,8 @@ export function createStore({ dataDir, env = process.env }) {
         ntfyPreview: maskSecret(effective.ntfyUrl),
         telegramConfigured: Boolean(effective.telegramBotToken && effective.telegramChatId),
         telegramChatId: effective.telegramChatId || "",
+        heartbeatConfigured: Boolean(effective.heartbeatUrl),
+        heartbeatPreview: maskSecret(effective.heartbeatUrl),
       },
     };
   }
@@ -213,7 +249,8 @@ export function createStore({ dataDir, env = process.env }) {
     return state.validators;
   }
 
-  function addValidators(rawInput) {
+  function addValidators(rawInput, { group } = {}) {
+    const normalizedGroup = group !== undefined ? normalizeGroupName(group) : "";
     const rawItems = Array.isArray(rawInput)
       ? rawInput.flatMap((entry) => String(entry ?? "").split(/[\s,;]+/))
       : String(rawInput ?? "").split(/[\s,;]+/);
@@ -266,25 +303,71 @@ export function createStore({ dataDir, env = process.env }) {
       throw new Error("Watchlist limit reached (max 200 validators)");
     }
 
+    let changed = false;
     if (added.length > 0) {
       state.validators.push(...added);
+      changed = true;
+    }
+    if (normalizedGroup) {
+      for (const id of uniqueNormalized) {
+        if (state.validatorGroups[id] !== normalizedGroup) {
+          state.validatorGroups[id] = normalizedGroup;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
       save();
     }
 
     return {
       validators: [...state.validators],
+      validatorGroups: { ...state.validatorGroups },
       added,
       skipped,
     };
   }
 
-  function addValidator(idOrPubkey) {
-    return addValidators(idOrPubkey).validators;
+  function addValidator(idOrPubkey, opts) {
+    return addValidators(idOrPubkey, opts).validators;
+  }
+
+  function getValidatorGroup(index, pubkey = "") {
+    const normIdx = normalizeValidatorId(index);
+    if (normIdx && state.validatorGroups[normIdx]) return state.validatorGroups[normIdx];
+    const normPub = normalizeValidatorId(pubkey);
+    if (normPub && state.validatorGroups[normPub]) return state.validatorGroups[normPub];
+    return "";
+  }
+
+  function setValidatorGroup(idOrPubkey, rawGroup, { aliasId = "" } = {}) {
+    const normalized = normalizeValidatorId(idOrPubkey);
+    if (!normalized) {
+      throw new Error("Invalid validator ID");
+    }
+    const group = normalizeGroupName(rawGroup);
+    const alias = normalizeValidatorId(aliasId);
+    if (group) {
+      state.validatorGroups[normalized] = group;
+      if (alias && state.validatorGroups[alias]) {
+        state.validatorGroups[alias] = group;
+      }
+    } else {
+      delete state.validatorGroups[normalized];
+      if (alias) delete state.validatorGroups[alias];
+    }
+    save();
+    return {
+      validator: normalized,
+      group,
+      validatorGroups: { ...state.validatorGroups },
+    };
   }
 
   function removeValidator(idOrPubkey) {
     const normalized = normalizeValidatorId(idOrPubkey) || String(idOrPubkey || "").trim();
     state.validators = state.validators.filter((v) => v !== normalized);
+    delete state.validatorGroups[normalized];
     save();
     return state.validators;
   }
@@ -318,6 +401,7 @@ export function createStore({ dataDir, env = process.env }) {
         diskWarningPct: [50, 99],
         maxFinalityGap: [1, 32],
         cooldownMinutes: [1, 1440],
+        heartbeatIntervalMinutes: [1, 1440],
       };
       for (const [k, [min, max]] of Object.entries(numBounds)) {
         if (rules[k] !== undefined) {
@@ -351,6 +435,10 @@ export function createStore({ dataDir, env = process.env }) {
           throw new Error("Invalid Telegram chat ID");
         }
         state.channels.telegramChatId = chatId;
+      }
+      if (channels.heartbeatUrl !== undefined) {
+        state.channels.heartbeatUrl =
+          channels.heartbeatUrl === "" ? "" : validateHttpUrl(channels.heartbeatUrl);
       }
     }
     save();
@@ -461,6 +549,8 @@ export function createStore({ dataDir, env = process.env }) {
     updateValidators,
     addValidator,
     addValidators,
+    getValidatorGroup,
+    setValidatorGroup,
     removeValidator,
     updateSettings,
     recordAttestationEpoch,

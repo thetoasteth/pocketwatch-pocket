@@ -986,6 +986,106 @@ tr.clickable:hover td {
   opacity: 0.55;
 }
 
+/* Stale / Disconnected Telemetry Banner */
+.stale-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 24px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--border);
+  background: var(--amber-soft);
+  color: var(--text);
+}
+
+.stale-bar.crit {
+  background: var(--red-soft);
+  border-bottom-color: rgba(239, 68, 68, 0.35);
+}
+
+.stale-bar.hidden {
+  display: none;
+}
+
+.chain-stats.is-stale {
+  opacity: 0.45;
+}
+
+/* Validator Group Filter Bar & Inline Editor */
+.group-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.group-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.group-chip {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--elevated);
+  color: var(--text-dim);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.group-chip:hover {
+  border-color: var(--gold);
+  color: var(--text);
+}
+
+.group-chip.active {
+  background: var(--gold-soft);
+  border-color: var(--gold);
+  color: var(--gold);
+}
+
+.group-summary {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.val-group-field {
+  flex: 0 1 200px;
+  min-width: 150px;
+}
+
+.val-group-editor {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.val-group-editor input {
+  width: 180px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.pill.group-pill {
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--text-dim);
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
 /* Progress Bars & Sparklines */
 .bar-track {
   height: 7px;

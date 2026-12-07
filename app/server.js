@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { createStore } from "./lib/store.js";
 import { createPrometheusClient, createEmptyPrometheusSnapshot } from "./lib/prometheus.js";
 import { createBeaconClient, computeClockPosition } from "./lib/beacon.js";
-import { createAlertManager } from "./lib/alerts.js";
+import { createAlertManager, createHeartbeatMonitor } from "./lib/alerts.js";
 import { createReleaseChecker } from "./lib/releases.js";
 import { buildSampleSnapshot } from "./lib/demo.js";
 
@@ -186,6 +186,10 @@ export function createApp({
     nodeLabel,
     ...(fetchImpl ? { fetchImpl } : {}),
   });
+  const heartbeat = createHeartbeatMonitor({
+    store,
+    ...(fetchImpl ? { fetchImpl } : {}),
+  });
   const releaseChecker = createReleaseChecker({
     dataDir,
     ...(fetchReleaseImpl ? { fetchReleaseImpl } : {}),
@@ -193,6 +197,8 @@ export function createApp({
 
   let latestSnapshot = {
     sample: false,
+    snapshotAt: null,
+    pollIntervalMs,
     nodeLabel,
     beacon: {
       configured: Boolean(store.getEffectiveBeaconUrl()),
@@ -212,6 +218,7 @@ export function createApp({
       active: Object.values(store.getState().alerts.active),
       incidents: store.getState().alerts.incidents.slice(0, 100),
     },
+    heartbeat: heartbeat.getStatus(),
     updates: {
       consensus: null,
       execution: null,
@@ -240,12 +247,16 @@ export function createApp({
           prometheus: promSnap,
           updates: updatesSnap,
         });
+        const heartbeatSnap = await heartbeat.pingIfDue();
         latestSnapshot = {
           sample: false,
+          snapshotAt: new Date().toISOString(),
+          pollIntervalMs,
           nodeLabel,
           beacon: beaconSnap,
           prometheus: promSnap,
           alerts: alertsSnap,
+          heartbeat: heartbeatSnap,
           updates: updatesSnap,
         };
       } finally {
@@ -344,13 +355,36 @@ export function createApp({
       if (req.method === "POST" && pathname === "/api/validators") {
         const body = await readJsonBody(req);
         const input = body.validators !== undefined ? body.validators : body.validator;
-        const result = store.addValidators(input);
+        const result = store.addValidators(input, { group: body.group });
         refresh().catch(() => {});
         sendJson(res, 200, {
           validators: result.validators,
+          validatorGroups: result.validatorGroups,
           added: result.added,
           skipped: result.skipped,
         });
+        return;
+      }
+
+      if (req.method === "PUT" && /^\/api\/validators\/[^/]+\/group$/.test(pathname)) {
+        const rawId = decodeURIComponent(
+          pathname.slice("/api/validators/".length, -"/group".length),
+        );
+        const body = await readJsonBody(req);
+        const result = store.setValidatorGroup(rawId, body.group ?? "", {
+          aliasId: body.pubkey || "",
+        });
+        if (Array.isArray(latestSnapshot.beacon?.validators)) {
+          for (const v of latestSnapshot.beacon.validators) {
+            if (
+              String(v.index) === String(result.validator) ||
+              (v.pubkey && v.pubkey.toLowerCase() === String(result.validator).toLowerCase())
+            ) {
+              v.group = result.group;
+            }
+          }
+        }
+        sendJson(res, 200, result);
         return;
       }
 
@@ -358,7 +392,17 @@ export function createApp({
         const id = decodeURIComponent(pathname.slice("/api/validators/".length));
         const list = store.removeValidator(id);
         refresh().catch(() => {});
-        sendJson(res, 200, { validators: list });
+        sendJson(res, 200, {
+          validators: list,
+          validatorGroups: { ...store.getState().validatorGroups },
+        });
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/heartbeat/test") {
+        const status = await heartbeat.sendTestPing();
+        latestSnapshot.heartbeat = status;
+        sendJson(res, 200, { ok: Boolean(status.ok), heartbeat: status });
         return;
       }
 
