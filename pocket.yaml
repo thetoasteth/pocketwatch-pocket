@@ -3,7 +3,7 @@ kind: Pocket
 metadata:
   id: pocketwatch
   name: "PocketWatch"
-  version: "1.0.2"
+  version: "1.0.3"
   description: Read-only Ethereum solo-staking console with validator tracking, attestation ribbons, self-hosted alerts, Prometheus, and Grafana dashboards.
 compatibility:
   architectures: [arm64, amd64]

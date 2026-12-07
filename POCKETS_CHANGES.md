@@ -35,3 +35,4 @@ lines added since the last Update as that version's summary.
 - Enable client update checks by default, preserve alert acknowledgements across restarts, and clear alert badge and banner on acknowledge
 - Fix inactivity-leak attestation classification, retry failed alert deliveries per channel, harden Grafana Containerfile, add NTFY_URL secret variable, and clarify auth and backup docs
 - Add external dead-man's-switch heartbeat monitoring, validator grouping, explicit stale-data warnings, and GitHub Actions CI
+- Release PocketWatch v1.0.3
