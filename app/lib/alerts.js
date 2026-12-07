@@ -95,16 +95,47 @@ async function fetchWithTimeout(fetchImpl, url, options, timeoutMs = DEFAULT_NOT
   }
 }
 
+function getConfiguredChannelKeys(channels = {}) {
+  const keys = [];
+  if (channels.webhookUrl) keys.push("webhook");
+  if (channels.ntfyUrl) keys.push("ntfy");
+  if (channels.telegramBotToken && channels.telegramChatId) keys.push("telegram");
+  return keys;
+}
+
+function deliveryChannelKey(channel) {
+  return channel === "discord" ? "webhook" : channel;
+}
+
+function formatDeliveryErrors(failedDeliveries = []) {
+  return failedDeliveries
+    .map((d) => `${d.channel}: ${d.error || (d.status ? `HTTP ${d.status}` : "delivery failed")}`)
+    .join("; ");
+}
+
+function retryDelayForAttempt(retryCount, cooldownMs) {
+  if (retryCount <= 1) return 0;
+  if (retryCount === 2) return Math.min(60 * 1000, cooldownMs);
+  if (retryCount === 3) return Math.min(5 * 60 * 1000, cooldownMs);
+  return Math.min(15 * 60 * 1000, cooldownMs);
+}
+
 export async function dispatchNotification(
   channels,
   alert,
-  { nodeLabel = "local-validator", fetchImpl = fetch, timeoutMs = DEFAULT_NOTIFY_TIMEOUT_MS } = {},
+  {
+    nodeLabel = "local-validator",
+    fetchImpl = fetch,
+    timeoutMs = DEFAULT_NOTIFY_TIMEOUT_MS,
+    onlyChannels = null,
+  } = {},
 ) {
   const prefix = alert.severity === "resolved" ? "[RESOLVED]" : `[${alert.severity.toUpperCase()}]`;
   const headline = `PocketWatch (${nodeLabel}) ${prefix} ${alert.title}`;
+  const allowed = onlyChannels ? new Set(onlyChannels) : null;
   const tasks = [];
 
-  if (channels.webhookUrl) {
+  if (channels.webhookUrl && (!allowed || allowed.has("webhook"))) {
     tasks.push(
       (async () => {
         const discord = isDiscordWebhook(channels.webhookUrl);
@@ -154,7 +185,7 @@ export async function dispatchNotification(
     );
   }
 
-  if (channels.ntfyUrl) {
+  if (channels.ntfyUrl && (!allowed || allowed.has("ntfy"))) {
     tasks.push(
       (async () => {
         try {
@@ -181,7 +212,7 @@ export async function dispatchNotification(
     );
   }
 
-  if (channels.telegramBotToken && channels.telegramChatId) {
+  if (channels.telegramBotToken && channels.telegramChatId && (!allowed || allowed.has("telegram"))) {
     tasks.push(
       (async () => {
         try {
@@ -450,8 +481,10 @@ export function createAlertManager({
     const nowMs = nowImpl();
     const nowIso = new Date(nowMs).toISOString();
     const cooldownMs = (rules.cooldownMinutes || 30) * 60 * 1000;
+    const configuredChannelKeys = getConfiguredChannelKeys(channels);
+    const configuredChannelSet = new Set(configuredChannelKeys);
     const findingKeys = new Set(findings.map((f) => f.key));
-    const pendingNotifications = [];
+    const pendingJobs = [];
     let dirty = false;
 
     for (const finding of findings) {
@@ -460,24 +493,57 @@ export function createAlertManager({
         Boolean(existing) &&
         (SEVERITY_RANK[finding.severity] ?? 0) > (SEVERITY_RANK[existing.severity] ?? 0);
 
-      let shouldNotify = false;
-      if (!existing) {
-        shouldNotify = true;
-      } else if (escalated) {
-        shouldNotify = true;
-      } else if (!existing.acknowledged) {
-        shouldNotify =
-          existing.severity !== finding.severity ||
-          (!finding.notifyOnce && nowMs - Date.parse(existing.lastNotifiedAt || 0) >= cooldownMs);
-      }
+      let fullNotify = false;
+      let retryChannels = [];
 
       if (!existing) {
-        state.alerts.active[finding.key] = {
+        fullNotify = true;
+      } else if (escalated) {
+        fullNotify = true;
+      } else if (!existing.acknowledged) {
+        const severityChanged = existing.severity !== finding.severity;
+        const cooldownElapsed =
+          !finding.notifyOnce &&
+          Boolean(existing.lastNotifiedAt) &&
+          nowMs - Date.parse(existing.lastNotifiedAt) >= cooldownMs;
+        if (severityChanged || cooldownElapsed) {
+          fullNotify = true;
+        } else if (Array.isArray(existing.pendingRetryChannels) && existing.pendingRetryChannels.length > 0) {
+          const validPending = existing.pendingRetryChannels.filter((k) =>
+            configuredChannelSet.has(k),
+          );
+          if (validPending.length !== existing.pendingRetryChannels.length) {
+            existing.pendingRetryChannels = validPending;
+            if (validPending.length === 0) {
+              existing.deliveryRetryCount = 0;
+              existing.lastDeliveryError = null;
+              if (!existing.lastNotifiedAt) existing.lastNotifiedAt = nowIso;
+            }
+            dirty = true;
+          }
+          if (validPending.length > 0) {
+            const delayMs = retryDelayForAttempt(existing.deliveryRetryCount || 1, cooldownMs);
+            const lastAttemptMs = Date.parse(existing.lastDeliveryAttemptAt || 0);
+            if (!Number.isFinite(lastAttemptMs) || nowMs - lastAttemptMs >= delayMs) {
+              retryChannels = validPending;
+            }
+          }
+        }
+      }
+
+      let activeEntry;
+      if (!existing) {
+        activeEntry = {
           ...finding,
           triggeredAt: nowIso,
-          lastNotifiedAt: shouldNotify ? nowIso : null,
+          lastNotifiedAt: configuredChannelKeys.length === 0 ? nowIso : null,
           acknowledged: false,
+          pendingRetryChannels: [],
+          deliveryRetryCount: 0,
+          lastDeliveryAttemptAt: null,
+          lastDeliveryError: null,
         };
+        state.alerts.active[finding.key] = activeEntry;
         state.alerts.incidents.unshift({
           id: `${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
           ...finding,
@@ -486,6 +552,7 @@ export function createAlertManager({
         });
         dirty = true;
       } else {
+        activeEntry = existing;
         existing.title = finding.title;
         existing.message = finding.message;
         existing.severity = finding.severity;
@@ -493,16 +560,40 @@ export function createAlertManager({
           existing.acknowledged = false;
           dirty = true;
         }
-        if (shouldNotify) {
-          existing.lastNotifiedAt = nowIso;
-          dirty = true;
-        }
       }
 
-      if (shouldNotify) {
-        pendingNotifications.push(
-          dispatchNotification(channels, finding, { nodeLabel, fetchImpl, timeoutMs }),
-        );
+      if (fullNotify) {
+        if (configuredChannelKeys.length === 0) {
+          activeEntry.lastNotifiedAt = nowIso;
+          activeEntry.pendingRetryChannels = [];
+          activeEntry.deliveryRetryCount = 0;
+          activeEntry.lastDeliveryError = null;
+          dirty = true;
+        } else {
+          pendingJobs.push({
+            kind: "active",
+            key: finding.key,
+            isFullSend: true,
+            promise: dispatchNotification(channels, finding, {
+              nodeLabel,
+              fetchImpl,
+              timeoutMs,
+              onlyChannels: configuredChannelKeys,
+            }),
+          });
+        }
+      } else if (retryChannels.length > 0) {
+        pendingJobs.push({
+          kind: "active",
+          key: finding.key,
+          isFullSend: false,
+          promise: dispatchNotification(channels, finding, {
+            nodeLabel,
+            fetchImpl,
+            timeoutMs,
+            onlyChannels: retryChannels,
+          }),
+        });
       }
     }
 
@@ -544,10 +635,49 @@ export function createAlertManager({
         state.alerts.incidents.unshift(resolvedEvent);
         dirty = true;
 
-        if (active.severity !== "info") {
-          pendingNotifications.push(
-            dispatchNotification(channels, resolvedEvent, { nodeLabel, fetchImpl, timeoutMs }),
-          );
+        if (active.severity !== "info" && configuredChannelKeys.length > 0) {
+          pendingJobs.push({
+            kind: "resolved",
+            event: resolvedEvent,
+            promise: dispatchNotification(channels, resolvedEvent, {
+              nodeLabel,
+              fetchImpl,
+              timeoutMs,
+            }),
+          });
+        }
+      }
+    }
+
+    if (pendingJobs.length > 0) {
+      const results = await Promise.all(pendingJobs.map((job) => job.promise));
+      for (let i = 0; i < pendingJobs.length; i += 1) {
+        const job = pendingJobs[i];
+        const deliveries = Array.isArray(results[i]) ? results[i] : [];
+        const failed = deliveries.filter((d) => !d.ok);
+        const succeeded = deliveries.filter((d) => d.ok);
+
+        if (job.kind === "active") {
+          const entry = state.alerts.active[job.key];
+          if (!entry) continue;
+          entry.lastDeliveryAttemptAt = nowIso;
+          if (failed.length === 0) {
+            entry.lastNotifiedAt = nowIso;
+            entry.pendingRetryChannels = [];
+            entry.deliveryRetryCount = 0;
+            entry.lastDeliveryError = null;
+          } else {
+            entry.pendingRetryChannels = failed.map((d) => deliveryChannelKey(d.channel));
+            entry.deliveryRetryCount = job.isFullSend ? 1 : (entry.deliveryRetryCount || 0) + 1;
+            entry.lastDeliveryError = formatDeliveryErrors(failed);
+            if (succeeded.length > 0) {
+              entry.lastNotifiedAt = nowIso;
+            }
+          }
+          dirty = true;
+        } else if (job.kind === "resolved" && failed.length > 0) {
+          job.event.deliveryError = formatDeliveryErrors(failed);
+          dirty = true;
         }
       }
     }
@@ -558,10 +688,6 @@ export function createAlertManager({
 
     if (dirty) {
       store.save();
-    }
-
-    if (pendingNotifications.length > 0) {
-      await Promise.all(pendingNotifications);
     }
 
     return {
@@ -610,6 +736,8 @@ export function createAlertManager({
     const state = store.getState();
     for (const item of Object.values(state.alerts.active)) {
       item.acknowledged = true;
+      item.pendingRetryChannels = [];
+      item.deliveryRetryCount = 0;
     }
     store.save();
     return Object.values(state.alerts.active);

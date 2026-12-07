@@ -11,7 +11,7 @@ PocketWatch is designed strictly for **read-only observability**:
 - **No validator keys, no keystores, no signing:** PocketWatch only reads Prometheus `/metrics` endpoints and standard read-only Beacon Node REST API endpoints (`/eth/v1/...`).
 - **Zero slashing risk:** Nothing in this stack can sign attestations, propose blocks, change fee recipients, or alter validator state.
 - **No privileged containers or host mounts:** All three services run as non-root users inside an isolated Compose network with bounded memory and TSDB retention (`30d` / `2GB`).
-- **Private access by default:** Pockets serves PocketWatch (and its `/grafana/` subpath proxy) over local loopback and optional private Tailscale Serve HTTPS — no public ports exposed.
+- **No built-in login — relies on Pockets and Tailscale for access control:** PocketWatch does not include its own authentication layer. Pockets serves PocketWatch (and its `/grafana/` subpath proxy) over local loopback and optional private Tailscale Serve HTTPS with no public ports exposed. Do **not** expose PocketWatch (`8080`) directly to a public network or untrusted LAN without an authenticating reverse proxy.
 
 > **Important Security Rules for Your Validator Node**
 > - Bind client `--metrics` and Beacon REST API endpoints **only** to your validator's **Tailscale IP (`100.x.y.z`)** or private **LAN IP** — **never** bind to `0.0.0.0` on a public internet-facing host.
@@ -57,6 +57,7 @@ PocketWatch is designed strictly for **read-only observability**:
 | `SCRAPE_INTERVAL` | plain | No | `15s` | `15s` |
 | `NODE_LABEL` | plain | No | `local-validator` | `home-nuc-1` |
 | `ALERT_WEBHOOK_URL` | secret | No | *(editable in UI)* | `https://discord.com/api/webhooks/...` |
+| `NTFY_URL` | secret | No | *(editable in UI)* | `https://ntfy.sh/your-private-topic` |
 | `TELEGRAM_BOT_TOKEN` | secret | No | *(editable in UI)* | `123456:ABC-DEF...` |
 | `TELEGRAM_CHAT_ID` | plain | No | *(editable in UI)* | `-1001234567890` |
 
@@ -102,6 +103,8 @@ Replace `<NODE_IP>` with your validator's **Tailscale IP** (e.g. `100.64.0.10`) 
 | `pocketwatch` | `512m` | `pocketwatch-data` (`/data`) | `auto` (watchlist, alert rules, incident & attestation history) |
 | `prometheus` | `1g` | `prometheus-data` (`/prometheus`) | `exclude` (ephemeral TSDB capped at 30d / 2GB) |
 | `grafana` | `512m` | `grafana-data` (`/var/lib/grafana`) | `auto` (preserves custom panels & preferences) |
+
+> **Alert Secrets & Backups:** Webhook URLs, ntfy topic URLs, and Telegram bot tokens entered in the PocketWatch web UI are saved in plain text inside `/data/state.json`, which is included in automatic `pocketwatch-data` backups. If you prefer to keep alert credentials out of volume backups, configure them via Pockets secret **Runtime variables** (`ALERT_WEBHOOK_URL`, `NTFY_URL`, `TELEGRAM_BOT_TOKEN`) instead.
 
 ## Verification & Development
 

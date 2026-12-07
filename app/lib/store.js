@@ -178,11 +178,12 @@ export function createStore({ dataDir, env = process.env }) {
 
   function getEffectiveChannels() {
     const envWebhook = String(env.ALERT_WEBHOOK_URL || "").trim();
+    const envNtfy = String(env.NTFY_URL || "").trim();
     const envTgToken = String(env.TELEGRAM_BOT_TOKEN || "").trim();
     const envTgChat = String(env.TELEGRAM_CHAT_ID || "").trim();
     return {
       webhookUrl: state.channels.webhookUrl || envWebhook,
-      ntfyUrl: state.channels.ntfyUrl || "",
+      ntfyUrl: state.channels.ntfyUrl || envNtfy,
       telegramBotToken: state.channels.telegramBotToken || envTgToken,
       telegramChatId: state.channels.telegramChatId || envTgChat,
     };

@@ -127,8 +127,59 @@ export function extractWithdrawalAddress(creds) {
   return null;
 }
 
+export function classifyAttestationReward(row, { inInactivityLeak = false } = {}) {
+  const source = Number(row?.source || 0);
+  const target = Number(row?.target || 0);
+  const head = Number(row?.head || 0);
+  const inactivity = Number(row?.inactivity || 0);
+  const rewardGwei = source + target + head + (inactivity < 0 ? inactivity : 0);
+
+  // Full miss: both source and target were actively penalized (< 0).
+  // In Ethereum consensus (Altair+), missed source/target always produce negative
+  // rewards both in normal epochs and during an inactivity leak.
+  if (source < 0 && target < 0) {
+    return {
+      status: "missed",
+      sourceHit: false,
+      targetHit: false,
+      headHit: false,
+      rewardGwei,
+    };
+  }
+
+  // Zero source & zero target with no positive head reward and no inactivity penalty:
+  // occurs during an inactivity leak when the validator attested timely (protocol zeros
+  // rewards while finality is stalled) or for non-active validators. Never treat as missed.
+  if (source === 0 && target === 0 && head <= 0 && inactivity >= 0) {
+    return {
+      status: inInactivityLeak ? "leak" : "unknown",
+      sourceHit: null,
+      targetHit: null,
+      headHit: null,
+      rewardGwei,
+    };
+  }
+
+  const sourceHit = source > 0 ? true : source < 0 ? false : inInactivityLeak ? true : null;
+  const targetHit =
+    target > 0 ? true : target < 0 || inactivity < 0 ? false : inInactivityLeak ? true : null;
+  const headHit = head > 0 ? true : inInactivityLeak ? null : false;
+  const status =
+    sourceHit === true && targetHit === true && headHit === true ? "optimal" : "suboptimal";
+
+  return {
+    status,
+    sourceHit,
+    targetHit,
+    headHit,
+    rewardGwei,
+  };
+}
+
 export function computeEpochEfficiency(row) {
-  if (!row || row.status === "missed") return 0;
+  if (!row) return null;
+  if (row.status === "leak" || row.status === "unknown") return null;
+  if (row.status === "missed") return 0;
   if (Number.isFinite(row.idealRewardGwei) && row.idealRewardGwei > 0) {
     const ratio = Math.max(0, Number(row.rewardGwei || 0)) / row.idealRewardGwei;
     return Math.round(Math.min(1, ratio) * 1000) / 10;
@@ -148,7 +199,9 @@ export function computeEffectiveness(attestationHistory = []) {
   let pctSum = 0;
   let count = 0;
   for (const row of attestationHistory) {
-    pctSum += computeEpochEfficiency(row);
+    const eff = computeEpochEfficiency(row);
+    if (eff === null) continue;
+    pctSum += eff;
     count += 1;
   }
   if (!count) return null;
@@ -427,8 +480,11 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
               `${baseUrl}/eth/v1/beacon/rewards/attestations/${targetRewardEpoch}`,
               { method: "POST", body: watchedIndices },
             );
+            const idealRewardsList = Array.isArray(rewardRes?.data?.ideal_rewards)
+              ? rewardRes.data.ideal_rewards
+              : [];
             const idealByEffective = new Map();
-            for (const ir of rewardRes?.data?.ideal_rewards || []) {
+            for (const ir of idealRewardsList) {
               const effKey = String(ir.effective_balance ?? "");
               const idealTotal =
                 Number(ir.source || 0) + Number(ir.target || 0) + Number(ir.head || 0);
@@ -438,21 +494,26 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
             }
 
             const totalRewards = rewardRes?.data?.total_rewards || [];
+            const hasIdealZeroLeak =
+              idealRewardsList.length > 0 &&
+              idealRewardsList.every(
+                (ir) =>
+                  Number(ir.source || 0) <= 0 &&
+                  Number(ir.target || 0) <= 0 &&
+                  Number(ir.head || 0) <= 0,
+              );
+            const anyInactivityPenalty = totalRewards.some(
+              (r) => Number(r.inactivity || 0) < 0,
+            );
+            const inInactivityLeak =
+              hasIdealZeroLeak ||
+              anyInactivityPenalty ||
+              (finalizedEpoch > 0 && currentEpoch - finalizedEpoch > 5);
+
             for (const row of totalRewards) {
               const idx = String(row.validator_index);
-              const source = Number(row.source || 0);
-              const target = Number(row.target || 0);
-              const head = Number(row.head || 0);
-              const sourceHit = source > 0;
-              const targetHit = target > 0;
-              const headHit = head > 0;
-              const rewardGwei = source + target + head;
-              const status =
-                !sourceHit && !targetHit
-                  ? "missed"
-                  : sourceHit && targetHit && headHit
-                    ? "optimal"
-                    : "suboptimal";
+              const { status, sourceHit, targetHit, headHit, rewardGwei } =
+                classifyAttestationReward(row, { inInactivityLeak });
               const effBal = effectiveBalanceByIndex.get(idx);
               const idealRewardGwei =
                 effBal !== undefined && idealByEffective.has(String(effBal))

@@ -977,6 +977,15 @@ tr.clickable:hover td {
   background: var(--red);
 }
 
+.tick.leak {
+  background: var(--sky);
+}
+
+.tick.unknown {
+  background: var(--text-muted);
+  opacity: 0.55;
+}
+
 /* Progress Bars & Sparklines */
 .bar-track {
   height: 7px;

@@ -124,6 +124,12 @@ test("Grafana provisioning and Containerfiles uphold read-only Pockets sandbox r
   assert.doesNotMatch(composeYaml, /GF_AUTH_ANONYMOUS_ORG_ROLE:\s*"?Admin"?/i);
   assert.doesNotMatch(composeYaml, /GF_SECURITY_ALLOW_EMBEDDING:\s*"?true"?/i);
 
+  const grafanaCf = fs.readFileSync(path.join(ROOT, "grafana", "Containerfile"), "utf8");
+  assert.match(grafanaCf, /GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer/);
+  assert.doesNotMatch(grafanaCf, /GF_AUTH_ANONYMOUS_ORG_ROLE=Admin/i);
+  assert.match(grafanaCf, /GF_SECURITY_ALLOW_EMBEDDING=false/);
+  assert.doesNotMatch(grafanaCf, /GF_SECURITY_ALLOW_EMBEDDING=true/i);
+
   for (const rel of ["app/Containerfile", "prometheus/Containerfile", "grafana/Containerfile"]) {
     const cf = fs.readFileSync(path.join(ROOT, rel), "utf8");
     assert.doesNotMatch(cf, /curl\s+[^|\n]*\|\s*(ba)?sh/i, `${rel} must not use curl | sh`);

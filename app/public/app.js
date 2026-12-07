@@ -169,13 +169,20 @@ function renderSparkline(points, { color = "#e5a93b", min = null, max = null } =
 }
 
 function computeEpochEfficiencyClient(a) {
-  if (!a || a.status === "missed") return 0;
+  if (!a || a.status === "leak" || a.status === "unknown") return null;
+  if (a.status === "missed") return 0;
   if (Number.isFinite(Number(a.efficiencyPct))) return Number(a.efficiencyPct);
   if (Number.isFinite(Number(a.idealRewardGwei)) && Number(a.idealRewardGwei) > 0) {
     return Math.min(100, Math.max(0, (Number(a.rewardGwei || 0) / Number(a.idealRewardGwei)) * 100));
   }
   const w = (a.sourceHit ? 14 : 0) + (a.targetHit ? 26 : 0) + (a.headHit ? 14 : 0);
   return (w / 54) * 100;
+}
+
+function formatVoteMark(hit) {
+  if (hit === true) return "✓";
+  if (hit === false) return "✕";
+  return "—";
 }
 
 function renderAttestationRibbon(attestations = []) {
@@ -188,9 +195,14 @@ function renderAttestationRibbon(attestations = []) {
       const votes =
         a.status === "missed"
           ? "missed"
-          : `${a.sourceHit ? "S✓" : "S✕"} ${a.targetHit ? "T✓" : "T✕"} ${a.headHit ? "H✓" : "H✕"}`;
-      const eff = computeEpochEfficiencyClient(a).toFixed(1);
-      const tip = `Epoch ${a.epoch} · ${a.status.toUpperCase()} (${eff}%) · ${votes} · Reward: ${fmtNum(a.rewardGwei)} Gwei`;
+          : a.status === "leak"
+            ? "inactivity leak (no penalty)"
+            : a.status === "unknown"
+              ? "no reward data"
+              : `S${formatVoteMark(a.sourceHit)} T${formatVoteMark(a.targetHit)} H${formatVoteMark(a.headHit)}`;
+      const eff = computeEpochEfficiencyClient(a);
+      const effText = eff !== null ? ` (${eff.toFixed(1)}%)` : "";
+      const tip = `Epoch ${a.epoch} · ${a.status.toUpperCase()}${effText} · ${votes} · Reward: ${fmtNum(a.rewardGwei)} Gwei`;
       return `<span class="tick ${esc(a.status)}" title="${esc(tip)}"></span>`;
     })
     .join("");
@@ -730,16 +742,29 @@ function renderValidatorDetailRegion(snap) {
                         .reverse()
                         .slice(0, 16)
                         .map(
-                          (a) => `
+                          (a) => {
+                            const eff = computeEpochEfficiencyClient(a);
+                            const pillClass =
+                              a.status === "optimal"
+                                ? "green"
+                                : a.status === "suboptimal"
+                                  ? "amber"
+                                  : a.status === "leak"
+                                    ? "sky"
+                                    : a.status === "unknown"
+                                      ? ""
+                                      : "red";
+                            return `
                         <tr>
                           <td class="mono">${fmtNum(a.epoch)}</td>
-                          <td><span class="pill ${a.status === "optimal" ? "green" : a.status === "suboptimal" ? "amber" : "red"}">${esc(a.status)}</span></td>
-                          <td>${a.sourceHit ? "✓" : "✕"}</td>
-                          <td>${a.targetHit ? "✓" : "✕"}</td>
-                          <td>${a.headHit ? "✓" : "✕"}</td>
-                          <td class="mono">${computeEpochEfficiencyClient(a).toFixed(1)}%</td>
+                          <td><span class="pill ${pillClass}">${esc(a.status)}</span></td>
+                          <td>${formatVoteMark(a.sourceHit)}</td>
+                          <td>${formatVoteMark(a.targetHit)}</td>
+                          <td>${formatVoteMark(a.headHit)}</td>
+                          <td class="mono">${eff !== null ? `${eff.toFixed(1)}%` : "—"}</td>
                           <td class="mono">${fmtNum(a.rewardGwei)} Gwei</td>
-                        </tr>`,
+                        </tr>`;
+                          },
                         )
                         .join("")}
                     </tbody>
@@ -1150,9 +1175,11 @@ function renderAlertsLive(snap) {
                     <div style="display:flex;align-items:center;gap:8px;margin-bottom:3px;flex-wrap:wrap">
                       ${severityPill(a.severity)}
                       ${a.acknowledged ? `<span class="pill">Acknowledged</span>` : ""}
+                      ${a.pendingRetryChannels?.length ? `<span class="pill amber" title="${esc(a.lastDeliveryError || "Delivery failed; retry scheduled")}">Retry Pending</span>` : ""}
                       <strong>${esc(a.title)}</strong>
                     </div>
                     <div class="card-sub">${esc(a.message)}</div>
+                    ${a.pendingRetryChannels?.length && a.lastDeliveryError ? `<div class="card-sub" style="color:var(--amber);margin-top:3px">Delivery retry pending (${esc(a.lastDeliveryError)})</div>` : ""}
                   </div>
                   <div class="card-sub mono">${fmtShortTime(a.triggeredAt)}</div>
                 </div>`,
@@ -1267,7 +1294,7 @@ function renderAlerts(snap) {
           </div>
         </div>
         <div class="card-sub" style="margin-bottom:12px">
-          Configure channels here or via Pockets <code>Runtime variables</code>. Secrets are stored locally in <code>/data</code> and never returned in full to the browser.
+          Prefer Pockets secret <code>Runtime variables</code> (<code>ALERT_WEBHOOK_URL</code>, <code>NTFY_URL</code>, <code>TELEGRAM_BOT_TOKEN</code>) to keep credentials out of <code>/data/state.json</code> backups. Values entered here are saved in <code>/data/state.json</code> and masked in the UI.
         </div>
 
         <div style="display:flex;flex-direction:column;gap:12px">

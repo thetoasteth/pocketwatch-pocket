@@ -67,6 +67,10 @@ runtimeVariables:
     kind: secret
     required: false
     purpose: Optional Discord webhook or generic JSON webhook URL for validator and node alerts.
+  - name: NTFY_URL
+    kind: secret
+    required: false
+    purpose: Optional ntfy topic URL for validator and node push alerts.
   - name: TELEGRAM_BOT_TOKEN
     kind: secret
     required: false

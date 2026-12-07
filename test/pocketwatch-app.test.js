@@ -9,6 +9,7 @@ import { createStore, normalizeValidatorId, maskSecret } from "../app/lib/store.
 import {
   classifyWithdrawalPrefix,
   extractWithdrawalAddress,
+  classifyAttestationReward,
   computeEffectiveness,
   computeRewardStats,
   parseChainSpec,
@@ -1417,5 +1418,299 @@ test("acknowledged client_update alerts persist across restart/startup polls wit
     assert.equal(resGethUpdated.active.length, 1);
     assert.equal(resGethUpdated.active[0].key, "client_update:prysm:v7.3.3");
     assert.equal(resGethUpdated.active[0].acknowledged, true);
+  });
+});
+
+test("inactivity leak zero rewards do not trigger false missed attestation alerts while real misses still do", async () => {
+  // Unit-level checks for classifyAttestationReward
+  assert.equal(
+    classifyAttestationReward(
+      { source: "0", target: "0", head: "0", inactivity: "0" },
+      { inInactivityLeak: true },
+    ).status,
+    "leak",
+  );
+  assert.equal(
+    classifyAttestationReward(
+      { source: "-4000", target: "-7600", head: "0", inactivity: "-20000" },
+      { inInactivityLeak: true },
+    ).status,
+    "missed",
+  );
+  assert.equal(
+    classifyAttestationReward(
+      { source: "0", target: "-7600", head: "0", inactivity: "-20000" },
+      { inInactivityLeak: true },
+    ).status,
+    "suboptimal",
+  );
+  assert.equal(
+    classifyAttestationReward(
+      { source: "4000", target: "-7600", head: "0" },
+      { inInactivityLeak: false },
+    ).status,
+    "suboptimal",
+  );
+  assert.equal(
+    classifyAttestationReward(
+      { source: "0", target: "0", head: "0" },
+      { inInactivityLeak: false },
+    ).status,
+    "unknown",
+  );
+
+  // Effectiveness ignores leak/unknown epochs so finality stalls don't drag it to 0%
+  assert.equal(
+    computeEffectiveness([
+      { status: "optimal", sourceHit: true, targetHit: true, headHit: true },
+      { status: "leak", sourceHit: null, targetHit: null, headHit: null },
+      { status: "unknown", sourceHit: null, targetHit: null, headHit: null },
+    ]),
+    100,
+  );
+  assert.equal(
+    computeEffectiveness([{ status: "leak", sourceHit: null, targetHit: null, headHit: null }]),
+    null,
+  );
+
+  // End-to-end Beacon client test across two inactivity-leak epochs:
+  // validator 101 attests timely (all 0s), validator 102 actually misses (negative rewards).
+  await withTempDir(async (dir) => {
+    const store = createStore({
+      dataDir: dir,
+      env: { BEACON_API_URL: "http://100.64.0.10:5052", VALIDATOR_INDICES: "101,102" },
+    });
+
+    let epoch = 300010;
+    const mockFetch = async (url, opts = {}) => {
+      const p = new URL(url).pathname;
+      if (p === "/eth/v1/config/spec") {
+        return { data: { SECONDS_PER_SLOT: "12", SLOTS_PER_EPOCH: "32", CONFIG_NAME: "mainnet" } };
+      }
+      if (p === "/eth/v1/node/syncing") {
+        return {
+          data: {
+            head_slot: String(epoch * 32 + 5),
+            sync_distance: "0",
+            is_syncing: false,
+            el_offline: false,
+          },
+        };
+      }
+      if (p === "/eth/v1/node/version") return { data: { version: "Prysm/v7.3.3" } };
+      if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
+        return {
+          data: {
+            current_justified: { epoch: "300001" },
+            finalized: { epoch: "300000" },
+          },
+        };
+      }
+      if (p === "/eth/v1/beacon/genesis") return { data: { genesis_time: "1606824023" } };
+      if (p === "/eth/v1/beacon/states/head/validators") {
+        return {
+          data: [
+            {
+              index: "101",
+              balance: "32000000000",
+              status: "active_ongoing",
+              validator: {
+                pubkey: "0x" + "11".repeat(48),
+                withdrawal_credentials: "0x01" + "00".repeat(31),
+                effective_balance: "32000000000",
+                slashed: false,
+              },
+            },
+            {
+              index: "102",
+              balance: "31990000000",
+              status: "active_ongoing",
+              validator: {
+                pubkey: "0x" + "22".repeat(48),
+                withdrawal_credentials: "0x01" + "00".repeat(31),
+                effective_balance: "32000000000",
+                slashed: false,
+              },
+            },
+          ],
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
+      if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
+      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
+        return {
+          data: {
+            ideal_rewards: [
+              { effective_balance: "32000000000", source: "0", target: "0", head: "0" },
+            ],
+            total_rewards: [
+              { validator_index: "101", source: "0", target: "0", head: "0", inactivity: "0" },
+              {
+                validator_index: "102",
+                source: "-4000",
+                target: "-7600",
+                head: "0",
+                inactivity: "-25000",
+              },
+            ],
+          },
+        };
+      }
+      throw new Error(`Unexpected mock URL ${p}`);
+    };
+
+    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    await client.collectSnapshot();
+    epoch = 300011;
+    const snap = await client.collectSnapshot();
+
+    const v101 = snap.validators.find((v) => v.index === "101");
+    const v102 = snap.validators.find((v) => v.index === "102");
+    assert.equal(v101.consecutiveMisses, 0);
+    assert.equal(v101.attestations.every((a) => a.status === "leak"), true);
+    assert.equal(v101.effectivenessPct, null);
+    assert.equal(v102.consecutiveMisses, 2);
+    assert.equal(v102.attestations.every((a) => a.status === "missed"), true);
+
+    const findings = evaluateAlertConditions({
+      rules: store.getState().rules,
+      beacon: snap,
+      prometheus: { connected: true },
+    });
+    assert.equal(findings.some((f) => f.key === "missed_attestations:101"), false);
+    assert.equal(findings.some((f) => f.key === "missed_attestations:102"), true);
+  });
+});
+
+test("alert manager tracks delivery failures per channel, retries failed channels, and respects backoff", async () => {
+  await withTempDir(async (dir) => {
+    const store = createStore({
+      dataDir: dir,
+      env: { NTFY_URL: "https://ntfy.sh/env-secret-topic" },
+    });
+    // NTFY_URL from env is exposed safely without writing to state.json
+    assert.equal(store.getEffectiveChannels().ntfyUrl, "https://ntfy.sh/env-secret-topic");
+    assert.equal(store.getSafeSettingsView().channels.ntfyConfigured, true);
+    assert.equal(store.getState().channels.ntfyUrl, "");
+
+    store.updateSettings({
+      rules: { cooldownMinutes: 30 },
+      channels: {
+        webhookUrl: "https://discord.com/api/webhooks/1/secret",
+        telegramBotToken: "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234",
+        telegramChatId: "-100123456",
+      },
+    });
+
+    let fakeNow = Date.parse("2026-12-08T00:00:00Z");
+    let failTelegram = true;
+    let failAll = false;
+    const calls = [];
+
+    const manager = createAlertManager({
+      store,
+      nodeLabel: "nuc-01",
+      nowImpl: () => fakeNow,
+      fetchImpl: async (url) => {
+        const ch = url.includes("discord.com")
+          ? "discord"
+          : url.includes("telegram.org")
+            ? "telegram"
+            : "ntfy";
+        calls.push({ ch, ts: fakeNow });
+        if (failAll) return { ok: false, status: 503 };
+        if (ch === "telegram" && failTelegram) return { ok: false, status: 502 };
+        return { ok: true, status: 200 };
+      },
+    });
+
+    const criticalBeacon = {
+      configured: true,
+      connected: true,
+      node: { isSyncing: false, syncDistance: 0, elOffline: false, currentEpoch: 100 },
+      finality: { justifiedEpoch: 100, finalizedEpoch: 99, gap: 1 },
+      syncCommittee: { watchedInCommittee: [] },
+      validators: [{ index: "42", consecutiveMisses: 4 }],
+      proposals: [],
+    };
+    const healthyProm = { configured: true, connected: true, targets: [] };
+
+    // 1. Partial failure: discord + ntfy succeed, telegram returns 502
+    const r1 = await manager.evaluateAndNotify({ beacon: criticalBeacon, prometheus: healthyProm });
+    assert.equal(calls.length, 3);
+    assert.deepEqual(r1.active[0].pendingRetryChannels, ["telegram"]);
+    assert.equal(r1.active[0].deliveryRetryCount, 1);
+    assert.match(r1.active[0].lastDeliveryError, /telegram: HTTP 502/);
+    assert.ok(r1.active[0].lastNotifiedAt);
+
+    // 2. Next poll (15s later): retries ONLY telegram (no spam to discord/ntfy); still failing -> enters 60s backoff
+    fakeNow += 15 * 1000;
+    const r2 = await manager.evaluateAndNotify({ beacon: criticalBeacon, prometheus: healthyProm });
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3].ch, "telegram");
+    assert.equal(r2.active[0].deliveryRetryCount, 2);
+
+    // 3. 15s later: still inside 60s backoff -> no call yet
+    fakeNow += 15 * 1000;
+    await manager.evaluateAndNotify({ beacon: criticalBeacon, prometheus: healthyProm });
+    assert.equal(calls.length, 4);
+
+    // 4. After 60s backoff elapses and telegram recovers: retries ONLY telegram and clears error
+    failTelegram = false;
+    fakeNow += 45 * 1000;
+    const r4 = await manager.evaluateAndNotify({ beacon: criticalBeacon, prometheus: healthyProm });
+    assert.equal(calls.length, 5);
+    assert.equal(calls[4].ch, "telegram");
+    assert.deepEqual(r4.active[0].pendingRetryChannels, []);
+    assert.equal(r4.active[0].deliveryRetryCount, 0);
+    assert.equal(r4.active[0].lastDeliveryError, null);
+
+    // 5. Total failure on a notifyOnce (client_update) alert: lastNotifiedAt stays null and retries on next poll
+    const callsBeforeUpdate = calls.length;
+    failAll = true;
+    const updates = {
+      consensus: {
+        clientId: "prysm",
+        displayName: "Prysm",
+        layer: "consensus",
+        currentVersion: "v7.3.1",
+        latestVersion: "v7.3.3",
+        updateAvailable: true,
+        releaseUrl: "https://github.com/OffchainLabs/prysm/releases/tag/v7.3.3",
+      },
+      execution: null,
+    };
+    fakeNow += 15 * 1000;
+    const u1 = await manager.evaluateAndNotify({
+      beacon: criticalBeacon,
+      prometheus: healthyProm,
+      updates,
+    });
+    const upd1 = u1.active.find((a) => a.rule === "client_update");
+    assert.equal(upd1.lastNotifiedAt, null);
+    assert.deepEqual(upd1.pendingRetryChannels.sort(), ["ntfy", "telegram", "webhook"]);
+    assert.equal(calls.length, callsBeforeUpdate + 3);
+
+    // Next poll once channels recover: notifyOnce alert retries and succeeds, then never resends
+    failAll = false;
+    fakeNow += 15 * 1000;
+    const u2 = await manager.evaluateAndNotify({
+      beacon: criticalBeacon,
+      prometheus: healthyProm,
+      updates,
+    });
+    const upd2 = u2.active.find((a) => a.rule === "client_update");
+    assert.ok(upd2.lastNotifiedAt);
+    assert.deepEqual(upd2.pendingRetryChannels, []);
+    assert.equal(calls.length, callsBeforeUpdate + 6);
+
+    fakeNow += 60 * 60 * 1000; // 1 hour later: notifyOnce alert must NOT resend
+    await manager.evaluateAndNotify({
+      beacon: { ...criticalBeacon, validators: [{ index: "42", consecutiveMisses: 0 }] },
+      prometheus: healthyProm,
+      updates,
+    });
+    // Only the [RESOLVED] notification for missed_attestations:42 fires (3 channels), NOT client_update
+    assert.equal(calls.length, callsBeforeUpdate + 9);
   });
 });
