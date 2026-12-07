@@ -21,7 +21,7 @@ import {
   createHeartbeatMonitor,
   dispatchNotification,
 } from "../app/lib/alerts.js";
-import { createPrometheusClient } from "../app/lib/prometheus.js";
+import { createPrometheusClient, extractClientVersion } from "../app/lib/prometheus.js";
 import { parseClientVersion, compareSemver, createReleaseChecker } from "../app/lib/releases.js";
 import { createApp } from "../app/server.js";
 import { createFormDraftStore, isEditableControl } from "../app/public/form-state.js";
@@ -1886,5 +1886,194 @@ test("validator grouping persists across reloads and works via HTTP API", async 
     });
     assert.equal(delRes.status, 200);
     assert.deepEqual(delRes.json().validatorGroups, {});
+  });
+});
+
+test("extractClientVersion skips runtime info metrics and identifies consensus and execution clients", () => {
+  assert.deepEqual(
+    extractClientVersion(
+      [
+        { metric: { __name__: "go_info", version: "go1.26.10" }, value: [1700000000, "1"] },
+        {
+          metric: { __name__: "prysm_version", version: "v7.3.3", commit: "5b7e5119" },
+          value: [1700000000, "1"],
+        },
+      ],
+      { expectedLayer: "consensus" },
+    ),
+    { version: "v7.3.3", clientHint: "prysm" },
+  );
+
+  assert.deepEqual(
+    extractClientVersion(
+      [
+        { metric: { __name__: "nodejs_version_info", version: "v20.18.0" }, value: [1700000000, "1"] },
+        { metric: { __name__: "lodestar_version", version: "v1.26.0" }, value: [1700000000, "1"] },
+      ],
+      { expectedLayer: "consensus" },
+    ),
+    { version: "v1.26.0", clientHint: "lodestar" },
+  );
+
+  assert.deepEqual(
+    extractClientVersion(
+      [
+        { metric: { __name__: "jvm_info", version: "21.0.4+7-LTS" }, value: [1700000000, "1"] },
+        { metric: { __name__: "beacon_teku_version", version: "25.1.0" }, value: [1700000000, "1"] },
+      ],
+      { expectedLayer: "consensus" },
+    ),
+    { version: "25.1.0", clientHint: "teku" },
+  );
+});
+
+test("consensus client updates are detected from Prometheus metrics even when Beacon API is not configured", async () => {
+  await withTempDir(async (dir) => {
+    const requestedRepos = [];
+    const app = createApp({
+      dataDir: dir,
+      prometheusUrl: "http://prometheus:9090",
+      pollIntervalMs: 0,
+      env: {},
+      prometheusFetchImpl: async (url) => {
+        if (url.includes("/api/v1/targets")) {
+          return {
+            status: "success",
+            data: {
+              activeTargets: [
+                { labels: { job: "consensus", component: "consensus" }, health: "up" },
+                { labels: { job: "execution", component: "execution" }, health: "up" },
+              ],
+            },
+          };
+        }
+        const q = new URL(url).searchParams.get("query") || "";
+        if (q === '{job="consensus",__name__=~".*(info|version).*"}') {
+          return {
+            status: "success",
+            data: {
+              result: [
+                { metric: { __name__: "go_info", version: "go1.26.10" }, value: [1700000000, "1"] },
+                { metric: { __name__: "prysm_version", version: "v7.3.3" }, value: [1700000000, "1"] },
+              ],
+            },
+          };
+        }
+        if (q === '{job="execution",__name__=~".*(info|version).*"}') {
+          return {
+            status: "success",
+            data: {
+              result: [
+                { metric: { __name__: "go_info", version: "go1.26.10" }, value: [1700000000, "1"] },
+                {
+                  metric: { __name__: "geth_info", version: "1.17.10-stable-1df30b18" },
+                  value: [1700000000, "1"],
+                },
+              ],
+            },
+          };
+        }
+        return { status: "success", data: { result: [] } };
+      },
+      fetchReleaseImpl: async (repo) => {
+        requestedRepos.push(repo);
+        if (repo === "OffchainLabs/prysm") {
+          return {
+            latestVersion: "v7.3.4",
+            tagName: "v7.3.4",
+            releaseUrl: "https://github.com/OffchainLabs/prysm/releases/tag/v7.3.4",
+            publishedAt: "2026-12-07T18:00:00Z",
+          };
+        }
+        if (repo === "ethereum/go-ethereum") {
+          return {
+            latestVersion: "v1.17.11",
+            tagName: "v1.17.11",
+            releaseUrl: "https://github.com/ethereum/go-ethereum/releases/tag/v1.17.11",
+            publishedAt: "2026-12-03T04:15:36Z",
+          };
+        }
+        return null;
+      },
+    });
+
+    const snap = await app.refresh();
+    assert.equal(snap.beacon.configured, false);
+    assert.equal(snap.prometheus.consensus.version, "v7.3.3");
+    assert.equal(snap.prometheus.consensus.clientHint, "prysm");
+    assert.deepEqual(requestedRepos.sort(), ["OffchainLabs/prysm", "ethereum/go-ethereum"]);
+    assert.equal(snap.updates.consensus.clientId, "prysm");
+    assert.equal(snap.updates.consensus.currentVersion, "v7.3.3");
+    assert.equal(snap.updates.consensus.latestVersion, "v7.3.4");
+    assert.equal(snap.updates.consensus.updateAvailable, true);
+    assert.equal(snap.updates.execution.clientId, "geth");
+    assert.equal(snap.updates.execution.updateAvailable, true);
+    assert.deepEqual(
+      snap.alerts.active.map((a) => a.key).sort(),
+      ["client_update:geth:v1.17.11", "client_update:prysm:v7.3.4"],
+    );
+  });
+});
+
+test("release checker revalidates after 1h using ETag and picks up newly published releases", async () => {
+  await withTempDir(async (dir) => {
+    let fakeNow = Date.parse("2026-12-08T00:00:00Z");
+    const calls = [];
+    let stage = 0;
+
+    const checker = createReleaseChecker({
+      dataDir: dir,
+      nowImpl: () => fakeNow,
+      fetchReleaseImpl: async (repo, opts = {}) => {
+        calls.push({ repo, etag: opts.etag || null });
+        stage += 1;
+        if (stage === 1) {
+          return {
+            latestVersion: "v7.3.3",
+            tagName: "v7.3.3",
+            releaseUrl: "https://github.com/OffchainLabs/prysm/releases/tag/v7.3.3",
+            publishedAt: "2026-12-01T00:00:00Z",
+            etag: '"etag-v733"',
+          };
+        }
+        if (stage === 2) {
+          return { notModified: true, etag: '"etag-v733"' };
+        }
+        return {
+          latestVersion: "v7.3.4",
+          tagName: "v7.3.4",
+          releaseUrl: "https://github.com/OffchainLabs/prysm/releases/tag/v7.3.4",
+          publishedAt: "2026-12-08T02:00:00Z",
+          etag: '"etag-v734"',
+        };
+      },
+    });
+
+    const r1 = await checker.checkStack({ consensusVersion: "v7.3.3", consensusHint: "prysm" });
+    assert.equal(r1.consensus.updateAvailable, false);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].etag, null);
+
+    // Within 1h TTL -> served from cache without calling GitHub
+    fakeNow += 30 * 60 * 1000;
+    const r2 = await checker.checkStack({ consensusVersion: "v7.3.3", consensusHint: "prysm" });
+    assert.equal(r2.consensus.latestVersion, "v7.3.3");
+    assert.equal(calls.length, 1);
+
+    // Past 1h TTL -> sends ETag, handles 304 Not Modified while preserving cached release
+    fakeNow += 31 * 60 * 1000;
+    const r3 = await checker.checkStack({ consensusVersion: "v7.3.3", consensusHint: "prysm" });
+    assert.equal(r3.consensus.latestVersion, "v7.3.3");
+    assert.equal(r3.consensus.updateAvailable, false);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].etag, '"etag-v733"');
+
+    // Past next 1h TTL -> picks up newly published v7.3.4
+    fakeNow += 61 * 60 * 1000;
+    const r4 = await checker.checkStack({ consensusVersion: "v7.3.3", consensusHint: "prysm" });
+    assert.equal(r4.consensus.latestVersion, "v7.3.4");
+    assert.equal(r4.consensus.updateAvailable, true);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].etag, '"etag-v733"');
   });
 });

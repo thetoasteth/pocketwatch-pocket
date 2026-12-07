@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const DEFAULT_CACHE_TTL_MS = 6 * 3600 * 1000;
+const DEFAULT_CACHE_TTL_MS = 60 * 60 * 1000;
 const ERROR_BACKOFF_MS = 30 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 8000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
@@ -56,14 +56,22 @@ export function compareSemver(a, b) {
 
 export function parseClientVersion(rawVersion, hintName = "") {
   const raw = String(rawVersion || "").trim();
-  const combined = `${hintName || ""} ${raw}`.trim();
-  if (!combined) return null;
+  const hint = String(hintName || "").trim();
+  if (!raw && !hint) return null;
 
   let clientId = null;
   for (const [id, regex] of CLIENT_ALIASES) {
-    if (regex.test(combined)) {
+    if (regex.test(raw)) {
       clientId = id;
       break;
+    }
+  }
+  if (!clientId && hint) {
+    for (const [id, regex] of CLIENT_ALIASES) {
+      if (regex.test(hint)) {
+        clientId = id;
+        break;
+      }
     }
   }
   if (!clientId) return null;
@@ -82,18 +90,28 @@ export function parseClientVersion(rawVersion, hintName = "") {
   };
 }
 
-async function defaultFetchGitHubRelease(repo, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+async function defaultFetchGitHubRelease(repo, { timeoutMs = DEFAULT_TIMEOUT_MS, etag = null } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const headers = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "PocketWatch-Validator-Monitor",
+    };
+    if (etag) {
+      headers["If-None-Match"] = etag;
+    }
     const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
       method: "GET",
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "PocketWatch-Validator-Monitor",
-      },
+      headers,
       signal: controller.signal,
     });
+    if (res.status === 304) {
+      return {
+        notModified: true,
+        etag: res.headers?.get?.("etag") || etag || null,
+      };
+    }
     if (!res.ok) {
       throw new Error(`GitHub API ${res.status} for ${repo}`);
     }
@@ -114,6 +132,7 @@ async function defaultFetchGitHubRelease(repo, { timeoutMs = DEFAULT_TIMEOUT_MS 
       tagName: String(data.tag_name || latest.normalized),
       releaseUrl,
       publishedAt: typeof data.published_at === "string" ? data.published_at : null,
+      etag: res.headers?.get?.("etag") || null,
     };
   } finally {
     clearTimeout(timer);
@@ -172,13 +191,27 @@ export function createReleaseChecker({
 
     const promise = (async () => {
       try {
-        const info = await fetchReleaseImpl(repo);
+        const info = await fetchReleaseImpl(repo, {
+          etag: cached && cached.ok ? cached.etag || null : null,
+        });
+        if (info && info.notModified && cached && cached.ok) {
+          const checkedAtMs = nowImpl();
+          cache[repo] = {
+            ...cached,
+            etag: info.etag || cached.etag || null,
+            checkedAtMs,
+            checkedAt: new Date(checkedAtMs).toISOString(),
+          };
+          persistCache();
+          return cache[repo];
+        }
         if (info && info.latestVersion) {
+          const checkedAtMs = nowImpl();
           cache[repo] = {
             ok: true,
             ...info,
-            checkedAtMs: nowImpl(),
-            checkedAt: new Date(nowImpl()).toISOString(),
+            checkedAtMs,
+            checkedAt: new Date(checkedAtMs).toISOString(),
           };
           persistCache();
           return cache[repo];
@@ -231,9 +264,14 @@ export function createReleaseChecker({
     };
   }
 
-  async function checkStack({ consensusVersion = "", executionVersion = "", executionHint = "" } = {}) {
+  async function checkStack({
+    consensusVersion = "",
+    consensusHint = "",
+    executionVersion = "",
+    executionHint = "",
+  } = {}) {
     const [consensus, execution] = await Promise.all([
-      consensusVersion ? checkClient(consensusVersion) : Promise.resolve(null),
+      consensusVersion ? checkClient(consensusVersion, consensusHint) : Promise.resolve(null),
       executionVersion ? checkClient(executionVersion, executionHint) : Promise.resolve(null),
     ]);
     return { consensus, execution };

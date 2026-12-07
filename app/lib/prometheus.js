@@ -1,6 +1,19 @@
 // Read-only client for the local PocketWatch Prometheus service.
+import { parseClientVersion } from "./releases.js";
 
 const DEFAULT_TIMEOUT_MS = 6000;
+const RUNTIME_INFO_METRICS = new Set([
+  "go_info",
+  "jvm_info",
+  "nodejs_version_info",
+  "python_info",
+  "ruby_info",
+  "dotnet_info",
+  "dotnet_build_info",
+  "rust_info",
+  "rustc_info",
+  "process_runtime_info",
+]);
 const FS_FILTER =
   'job="node_exporter",fstype!~"tmpfs|overlay|squashfs|ramfs|devtmpfs|nsfs|fuse.*",mountpoint!~"/var/snap.*|/snap.*|/run.*|/var/lib/docker.*|/var/lib/containers.*"';
 const NET_FILTER = 'job="node_exporter",device!~"lo|veth.*|docker.*|br-.*|cni.*"';
@@ -44,6 +57,8 @@ export function createEmptyPrometheusSnapshot({ connected = false, error = null 
     },
     consensus: {
       up: null,
+      version: null,
+      clientHint: null,
       headSlot: null,
       slotLag: null,
       finalizedEpoch: null,
@@ -214,18 +229,42 @@ function mergeFilesystems(pctRows = [], sizeRows = [], availRows = [], derivRows
   return [...byDeviceOrMount.values()].sort((a, b) => b.usedPct - a.usedPct);
 }
 
-function extractExecutionVersion(infoRows = []) {
+export function extractClientVersion(infoRows = [], { expectedLayer = null } = {}) {
+  let fallback = null;
+  let anyClientMatch = null;
+
   for (const row of infoRows) {
     const metric = row.metric || {};
     const metricName = String(metric.__name__ || "");
     const rawVer = String(metric.version || metric.client_version || "").trim();
     if (!rawVer) continue;
-    // Skip Go runtime go_info{version="go1.23.x"} unless it actually names an EL client
-    if (metricName === "go_info" && /^go\d/i.test(rawVer)) continue;
-    const hint = String(metric.client || metric.name || metricName.split("_")[0] || "").trim();
-    return { version: rawVer, clientHint: hint || null };
+
+    // Skip language/runtime info metrics (go_info, jvm_info, nodejs_version_info, etc.)
+    // unless their version string actually names a known Ethereum client.
+    if (RUNTIME_INFO_METRICS.has(metricName) && !parseClientVersion(rawVer)) continue;
+
+    const hintTokens = [metric.client, metric.name, metricName.replace(/_/g, " ")]
+      .filter(Boolean)
+      .join(" ")
+      .trim();
+    const parsed = parseClientVersion(rawVer, hintTokens);
+    if (parsed) {
+      if (!expectedLayer || parsed.layer === expectedLayer) {
+        return { version: rawVer, clientHint: parsed.clientId };
+      }
+      if (!anyClientMatch) {
+        anyClientMatch = { version: rawVer, clientHint: parsed.clientId };
+      }
+      continue;
+    }
+
+    if (!fallback) {
+      const hint = String(metric.client || metric.name || metricName.split("_")[0] || "").trim();
+      fallback = { version: rawVer, clientHint: hint || null };
+    }
   }
-  return { version: null, clientHint: null };
+
+  return anyClientMatch || fallback || { version: null, clientHint: null };
 }
 
 export function createPrometheusClient({
@@ -303,6 +342,7 @@ export function createPrometheusClient({
         elBlockExecSec,
         elMemoryBytes,
         clUp,
+        clInfoRows,
         clHeadSlot,
         clSlotLag,
         clFinalizedEpoch,
@@ -370,6 +410,7 @@ export function createPrometheusClient({
           'max(process_resident_memory_bytes{job="execution"} or go_memstats_sys_bytes{job="execution"} or system_memory_used{job="execution"} or go_memstats_alloc_bytes{job="execution"} or jvm_memory_bytes_used{job="execution",area="heap"} or dotnet_total_memory_bytes{job="execution"})',
         ),
         queryScalar('max(up{job="consensus"})'),
+        queryInstant('{job="consensus",__name__=~".*(info|version).*"}').catch(() => []),
         queryScalar('max(beacon_head_slot{job="consensus"})'),
         queryScalar(
           'clamp_min(max(slotclock_present_slot{job="consensus"} or beacon_clock_time_slot{job="consensus"} or beacon_clock_slot{job="consensus"} or beacon_slot{job="consensus"}) - max(beacon_head_slot{job="consensus"}), 0)',
@@ -452,7 +493,8 @@ export function createPrometheusClient({
         ),
       ]);
 
-      const elVer = extractExecutionVersion(elInfoRows);
+      const elVer = extractClientVersion(elInfoRows, { expectedLayer: "execution" });
+      const clVer = extractClientVersion(clInfoRows, { expectedLayer: "consensus" });
       const ramUsedBytes =
         hostRamTotalBytes !== null && hostRamAvailBytes !== null
           ? Math.max(0, hostRamTotalBytes - hostRamAvailBytes)
@@ -487,6 +529,8 @@ export function createPrometheusClient({
         },
         consensus: {
           up: clUp === null ? null : clUp >= 1,
+          version: clVer.version,
+          clientHint: clVer.clientHint,
           headSlot: clHeadSlot,
           slotLag: clSlotLag,
           finalizedEpoch: clFinalizedEpoch,

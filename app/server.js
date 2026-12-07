@@ -175,11 +175,15 @@ export function createApp({
   pollIntervalMs = Number(process.env.POLL_INTERVAL_MS || 15000),
   env = process.env,
   fetchImpl,
+  prometheusFetchImpl,
   fetchReleaseImpl,
   httpRequestImpl = http.request,
 } = {}) {
   const store = createStore({ dataDir, env });
-  const prometheus = createPrometheusClient({ baseUrl: prometheusUrl });
+  const prometheus = createPrometheusClient({
+    baseUrl: prometheusUrl,
+    ...(prometheusFetchImpl ? { fetchImpl: prometheusFetchImpl } : {}),
+  });
   const beacon = createBeaconClient({ store, ...(fetchImpl ? { fetchImpl } : {}) });
   const alertManager = createAlertManager({
     store,
@@ -235,9 +239,14 @@ export function createApp({
           prometheus.collectSnapshot(),
           beacon.collectSnapshot(),
         ]);
+        const beaconVersion =
+          beaconSnap.node?.version && beaconSnap.node.version !== "Unknown"
+            ? beaconSnap.node.version
+            : "";
         const updatesSnap = store.getState().rules.clientUpdateEnabled
           ? await releaseChecker.checkStack({
-              consensusVersion: beaconSnap.node?.version || "",
+              consensusVersion: beaconVersion || promSnap.consensus?.version || "",
+              consensusHint: promSnap.consensus?.clientHint || "",
               executionVersion: promSnap.execution?.version || "",
               executionHint: promSnap.execution?.clientHint || "",
             })

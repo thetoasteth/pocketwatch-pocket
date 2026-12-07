@@ -1099,7 +1099,9 @@ function renderNode(snap) {
   const finalityGap = beacon.finality?.gap ?? null;
 
   const elId = clientIdentity(el.version, updates.execution, el.clientHint);
-  const clId = clientIdentity(beacon.node?.version, updates.consensus);
+  const clRawVersion =
+    beacon.node?.version && beacon.node.version !== "Unknown" ? beacon.node.version : cl.version;
+  const clId = clientIdentity(clRawVersion, updates.consensus, cl.clientHint);
 
   // ---- Sidecars as KPI cells ----
   let vcCell;

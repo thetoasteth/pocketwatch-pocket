@@ -36,3 +36,4 @@ lines added since the last Update as that version's summary.
 - Fix inactivity-leak attestation classification, retry failed alert deliveries per channel, harden Grafana Containerfile, add NTFY_URL secret variable, and clarify auth and backup docs
 - Add external dead-man's-switch heartbeat monitoring, validator grouping, explicit stale-data warnings, and GitHub Actions CI
 - Release PocketWatch v1.0.3
+- Detect consensus client versions from Prometheus metrics when Beacon API is unset and refresh GitHub release checks hourly with ETag caching

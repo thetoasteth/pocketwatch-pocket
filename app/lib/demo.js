@@ -206,6 +206,8 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
       },
       consensus: {
         up: true,
+        version: "Lighthouse/v7.0.1-sample",
+        clientHint: "lighthouse",
         headSlot: clock.slot,
         slotLag: 0,
         finalizedEpoch: clock.epoch - 2,
