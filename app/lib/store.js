@@ -17,7 +17,7 @@ export const DEFAULT_ALERT_RULES = {
   diskWarningPct: 85,
   finalityDelayEnabled: true,
   maxFinalityGap: 2,
-  clientUpdateEnabled: false,
+  clientUpdateEnabled: true,
   cooldownMinutes: 30,
 };
 

@@ -1299,7 +1299,7 @@ test("Balance history retains 7+ days compactly and APR handles withdrawal sweep
   });
 });
 
-test("HTTP server skips GitHub release checks when clientUpdateEnabled is false", async () => {
+test("HTTP server enables GitHub release checks by default and skips them when disabled", async () => {
   await withTempDir(async (dir) => {
     let releaseCalls = 0;
     const app = createApp({
@@ -1331,16 +1331,91 @@ test("HTTP server skips GitHub release checks when clientUpdateEnabled is false"
       },
     });
 
-    // Default clientUpdateEnabled is false -> zero GitHub calls
-    const snapOff = await app.refresh();
-    assert.equal(releaseCalls, 0);
-    assert.equal(snapOff.updates.consensus, null);
-
-    // Enabling clientUpdateEnabled queries GitHub and surfaces update info
-    app.store.updateSettings({ rules: { clientUpdateEnabled: true } });
+    // Default clientUpdateEnabled is true -> queries GitHub and surfaces update info
     const snapOn = await app.refresh();
     assert.equal(releaseCalls, 1);
     assert.equal(snapOn.updates.consensus.updateAvailable, true);
     assert.equal(snapOn.updates.consensus.latestVersion, "v7.1.0");
+    assert.equal(snapOn.alerts.active.length, 1);
+    assert.equal(snapOn.alerts.active[0].acknowledged, false);
+
+    // Disabling clientUpdateEnabled skips GitHub checks and resolves update alerts
+    app.store.updateSettings({ rules: { clientUpdateEnabled: false } });
+    const snapOff = await app.refresh();
+    assert.equal(releaseCalls, 1);
+    assert.equal(snapOff.updates.consensus, null);
+    assert.equal(snapOff.alerts.active.length, 0);
+  });
+});
+
+test("acknowledged client_update alerts persist across restart/startup polls without data and resolve when updated", async () => {
+  await withTempDir(async (dir) => {
+    const store = createStore({ dataDir: dir });
+    const manager = createAlertManager({ store, nodeLabel: "nuc-01" });
+
+    const outdatedUpdates = {
+      consensus: {
+        clientId: "prysm",
+        displayName: "Prysm",
+        layer: "consensus",
+        currentVersion: "v7.3.1",
+        latestVersion: "v7.3.3",
+        updateAvailable: true,
+        releaseUrl: "https://github.com/OffchainLabs/prysm/releases/tag/v7.3.3",
+      },
+      execution: {
+        clientId: "geth",
+        displayName: "Geth",
+        layer: "execution",
+        currentVersion: "v1.17.10",
+        latestVersion: "v1.17.11",
+        updateAvailable: true,
+        releaseUrl: "https://github.com/ethereum/go-ethereum/releases/tag/v1.17.11",
+      },
+    };
+
+    const res1 = await manager.evaluateAndNotify({
+      beacon: { configured: true, connected: true },
+      prometheus: { configured: true, connected: true },
+      updates: outdatedUpdates,
+    });
+    assert.equal(res1.active.length, 2);
+
+    manager.acknowledgeAll();
+
+    // Simulate container restart: first poll happens before Prometheus/Beacon return versions
+    const resRestart = await manager.evaluateAndNotify({
+      beacon: { configured: true, connected: false },
+      prometheus: { configured: true, connected: false },
+      updates: { consensus: null, execution: null },
+    });
+    assert.equal(resRestart.active.length, 2);
+    assert.equal(resRestart.active.every((a) => a.acknowledged === true), true);
+
+    // Next poll once clients report again must keep both alerts acknowledged
+    const resRecovered = await manager.evaluateAndNotify({
+      beacon: { configured: true, connected: true },
+      prometheus: { configured: true, connected: true },
+      updates: outdatedUpdates,
+    });
+    assert.equal(resRecovered.active.length, 2);
+    assert.equal(resRecovered.active.every((a) => a.acknowledged === true), true);
+
+    // Once Geth is actually updated, only Geth resolves while Prysm stays acknowledged
+    const resGethUpdated = await manager.evaluateAndNotify({
+      beacon: { configured: true, connected: true },
+      prometheus: { configured: true, connected: true },
+      updates: {
+        consensus: outdatedUpdates.consensus,
+        execution: {
+          ...outdatedUpdates.execution,
+          currentVersion: "v1.17.11",
+          updateAvailable: false,
+        },
+      },
+    });
+    assert.equal(resGethUpdated.active.length, 1);
+    assert.equal(resGethUpdated.active[0].key, "client_update:prysm:v7.3.3");
+    assert.equal(resGethUpdated.active[0].acknowledged, true);
   });
 });

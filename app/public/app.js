@@ -258,9 +258,10 @@ function updateTopBar(snap) {
   }
 
   $("#nav-val-count").textContent = String((beacon.validators || []).length);
+  const unackedCount = alerts.filter((a) => !a.acknowledged).length;
   const alertCountEl = $("#nav-alert-count");
-  alertCountEl.textContent = String(alerts.length);
-  alertCountEl.classList.toggle("hidden", alerts.length === 0);
+  alertCountEl.textContent = String(unackedCount);
+  alertCountEl.classList.toggle("hidden", unackedCount === 0);
 }
 
 function updateChronometerTick() {
@@ -349,6 +350,7 @@ function renderCockpit(snap) {
   const availableUpdates = [updates.consensus, updates.execution].filter((u) => u?.updateAvailable);
   const validators = beacon.validators || [];
   const activeAlerts = snap.alerts?.active || [];
+  const unackedAlerts = activeAlerts.filter((a) => !a.acknowledged);
   const nonSelfTargets = (prom.targets || []).filter((t) => t.job !== "prometheus");
 
   const needsSetup = !snap.sample && !beacon.configured && nonSelfTargets.length === 0;
@@ -369,13 +371,22 @@ function renderCockpit(snap) {
 
   return `
     ${
-      activeAlerts.length
-        ? `<div class="banner ${activeAlerts.some((a) => a.severity === "critical") ? "crit" : "warn"}">
+      unackedAlerts.length
+        ? `<div class="banner ${
+            unackedAlerts.some((a) => a.severity === "critical")
+              ? "crit"
+              : unackedAlerts.some((a) => a.severity === "warning")
+                ? "warn"
+                : "gold"
+          }">
             <div>
-              <strong>${activeAlerts.length} active alert${activeAlerts.length > 1 ? "s" : ""}:</strong>
-              ${esc(activeAlerts[0].title)}
+              <strong>${unackedAlerts.length} active alert${unackedAlerts.length > 1 ? "s" : ""}:</strong>
+              ${esc(unackedAlerts[0].title)}
             </div>
-            <button class="btn btn-sm" data-nav="alerts">Inspect Alerts</button>
+            <div class="form-row">
+              <button class="btn btn-sm" id="btn-ack-banner">Acknowledge</button>
+              <button class="btn btn-sm" data-nav="alerts">Inspect Alerts</button>
+            </div>
           </div>`
         : ""
     }
@@ -1114,13 +1125,20 @@ function renderChannelBadge(configured, preview) {
 
 function renderAlertsLive(snap) {
   const active = snap.alerts?.active || [];
+  const unackedCount = active.filter((a) => !a.acknowledged).length;
   const incidents = snap.alerts?.incidents || [];
 
   return `
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">Active Alerts (${active.length})</h2>
-          ${active.length ? `<button class="btn btn-sm" id="btn-ack-alerts">Acknowledge All</button>` : ""}
+          ${
+            unackedCount > 0
+              ? `<button class="btn btn-sm" id="btn-ack-alerts">Acknowledge All</button>`
+              : active.length > 0
+                ? `<span class="pill">All Acknowledged</span>`
+                : ""
+          }
         </div>
         ${
           active.length
@@ -1232,7 +1250,7 @@ function renderAlerts(snap) {
         </div>
         <div class="rule-row">
           <label class="rule-check"><input type="checkbox" name="clientUpdateEnabled" ${rules.clientUpdateEnabled ? "checked" : ""}/> Client software updates (GitHub check)</label>
-          <span class="card-sub">Opt-in · 1x/release</span>
+          <span class="card-sub">Notify once / release</span>
         </div>
         <div class="rule-row">
           <span class="card-sub">Repeat cooldown (minutes)</span>
@@ -1466,17 +1484,45 @@ function bindValidatorDynamicHandlers() {
   });
 }
 
-function bindAlertsLiveHandlers() {
-  $("#btn-ack-alerts")?.addEventListener("click", async () => {
-    await api("/api/alerts/acknowledge", { method: "POST" });
+async function acknowledgeAlerts() {
+  try {
+    if (state.sampleMode) {
+      for (const a of state.snapshot?.alerts?.active || []) {
+        a.acknowledged = true;
+      }
+      render();
+      showToast("Alerts acknowledged");
+      return;
+    }
+    const res = await api("/api/alerts/acknowledge", { method: "POST" });
+    if (state.snapshot?.alerts && Array.isArray(res.active)) {
+      state.snapshot.alerts.active = res.active;
+      render();
+    }
     showToast("Alerts acknowledged");
     await loadSnapshot();
-  });
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function bindAlertsLiveHandlers() {
+  $("#btn-ack-alerts")?.addEventListener("click", acknowledgeAlerts);
 
   $("#btn-clear-incidents")?.addEventListener("click", async () => {
-    await api("/api/alerts/incidents", { method: "DELETE" });
-    showToast("Incident log cleared");
-    await loadSnapshot();
+    try {
+      if (state.sampleMode) {
+        if (state.snapshot?.alerts) state.snapshot.alerts.incidents = [];
+        render();
+        showToast("Incident log cleared");
+        return;
+      }
+      await api("/api/alerts/incidents", { method: "DELETE" });
+      showToast("Incident log cleared");
+      await loadSnapshot();
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 }
 
@@ -1484,6 +1530,8 @@ function bindViewHandlers() {
   $$("[data-nav]").forEach((btn) => {
     btn.addEventListener("click", () => setView(btn.dataset.nav));
   });
+
+  $("#btn-ack-banner")?.addEventListener("click", acknowledgeAlerts);
 
   $("#btn-enable-sample")?.addEventListener("click", () => {
     setSampleMode(true);

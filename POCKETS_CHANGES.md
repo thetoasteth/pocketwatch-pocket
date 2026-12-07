@@ -32,3 +32,4 @@ lines added since the last Update as that version's summary.
 - Point Pockets link in README to the Pockets GitHub repository
 - Harden alerting reliability, proposal tracking, 7d sweep-aware rewards, dynamic chain spec (Gnosis), and read-only Grafana Viewer mode
 - Release PocketWatch v1.0.2
+- Enable client update checks by default, preserve alert acknowledgements across restarts, and clear alert badge and banner on acknowledge

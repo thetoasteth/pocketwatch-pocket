@@ -32,6 +32,15 @@ const BEACON_RULES = new Set([
 
 const PROMETHEUS_RULES = new Set(["target_down", "low_peers", "high_disk"]);
 
+const CONSENSUS_CLIENTS = new Set([
+  "prysm",
+  "lighthouse",
+  "teku",
+  "nimbus",
+  "lodestar",
+  "grandine",
+]);
+
 const RULE_ENABLE_FLAGS = {
   node_unreachable: "nodeUnreachableEnabled",
   missed_attestations: "missedAttestationsEnabled",
@@ -389,6 +398,8 @@ export function evaluateAlertConditions({
         findings.push({
           key: `client_update:${u.clientId}:${u.latestVersion}`,
           rule: "client_update",
+          layer: u.layer,
+          clientId: u.clientId,
           severity: "info",
           notifyOnce: true,
           title: `${u.displayName} update available (${u.currentVersion} → ${u.latestVersion})`,
@@ -506,6 +517,13 @@ export function createAlertManager({
       if (!isRuleEnabled(rules, active.rule)) return false;
       if (BEACON_RULES.has(active.rule) && beaconUnavailable) return true;
       if (PROMETHEUS_RULES.has(active.rule) && prometheusUnavailable) return true;
+      if (active.rule === "client_update") {
+        const parts = String(active.key || "").split(":");
+        const clientId = active.clientId || parts[1] || "";
+        const layer = active.layer || (CONSENSUS_CLIENTS.has(clientId) ? "consensus" : "execution");
+        const layerUpdate = layer === "consensus" ? updates?.consensus : updates?.execution;
+        if (!layerUpdate || !layerUpdate.latestVersion) return true;
+      }
       return false;
     };
 
