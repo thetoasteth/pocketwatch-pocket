@@ -1,4 +1,9 @@
-import { computeClockPosition } from "./beacon.js";
+import {
+  computeClockPosition,
+  computeSweepCycleSeconds,
+  estimateValidatorNextSweep,
+  DEFAULT_CHAIN_SPEC,
+} from "./beacon.js";
 
 // Deterministic sample dataset used ONLY when the user toggles Sample Preview mode.
 export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
@@ -111,6 +116,63 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
   ];
 
   const now = Date.now();
+  const sampleTotalValidators = 2_040_000;
+  const sampleDensityBins = [
+    0.42, 0.45, 0.48, 0.52, 0.56, 0.58, 0.6, 0.57,
+    0.54, 0.51, 0.49, 0.48, 0.46, 0.44, 0.41, 0.39,
+  ];
+  const sampleSweepableRatio =
+    sampleDensityBins.reduce((a, b) => a + b, 0) / sampleDensityBins.length;
+  const sampleCycle = computeSweepCycleSeconds({
+    totalValidators: sampleTotalValidators,
+    densityBins: sampleDensityBins,
+    sweepableRatio: sampleSweepableRatio,
+    spec: DEFAULT_CHAIN_SPEC,
+  });
+  // Place the sample sweep cursor just ahead of #482910 (wrapping via ~1.72M) so
+  // #482910 is ~2.5d away, #619402 is ~3.2d away, and #1108455 shows 0x02 compounding.
+  const sampleSweepContext = {
+    cursorValidatorIndex: 1_785_420,
+    cursorSlot: clock.slot,
+    totalValidators: sampleTotalValidators,
+    estimatedSweepableValidators: Math.round(sampleTotalValidators * sampleSweepableRatio),
+    sweepableRatio: Math.round(sampleSweepableRatio * 1000) / 1000,
+    densityBins: sampleDensityBins,
+    cycleDurationSeconds: sampleCycle.cycleDurationSeconds,
+    confidence: "high",
+    sampledAt: new Date(now).toISOString(),
+  };
+
+  for (const v of validators) {
+    v.withdrawableEpoch = "18446744073709551615";
+    v.nextSweep = estimateValidatorNextSweep({
+      validator: v,
+      sweepContext: sampleSweepContext,
+      currentEpoch: clock.epoch,
+      headSlot: clock.slot,
+      genesisTime: clock.genesisTime,
+      nowMs: now,
+      spec: DEFAULT_CHAIN_SPEC,
+    });
+  }
+
+  let nextWatchedSweep = null;
+  for (const v of validators) {
+    const ns = v.nextSweep;
+    if (!ns?.eligible || !Number.isFinite(ns.etaSeconds)) continue;
+    if (!nextWatchedSweep || ns.etaSeconds < nextWatchedSweep.etaSeconds) {
+      nextWatchedSweep = {
+        validatorIndex: v.index,
+        kind: ns.kind,
+        etaSeconds: ns.etaSeconds,
+        etaTimestamp: ns.etaTimestamp,
+        estimatedSlot: ns.estimatedSlot,
+        validatorsAhead: ns.validatorsAhead,
+        sweepableExcessEth: ns.sweepableExcessEth,
+      };
+    }
+  }
+
   const makeSpark = (base, amp) =>
     Array.from({ length: 20 }, (_, i) => ({
       ts: now - (19 - i) * 180 * 1000,
@@ -144,6 +206,19 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
       },
       syncCommittee: {
         watchedInCommittee: ["482910"],
+      },
+      withdrawalSweep: {
+        available: true,
+        cursorValidatorIndex: sampleSweepContext.cursorValidatorIndex,
+        cursorSlot: sampleSweepContext.cursorSlot,
+        totalValidators: sampleSweepContext.totalValidators,
+        estimatedSweepableValidators: sampleSweepContext.estimatedSweepableValidators,
+        sweepableRatio: sampleSweepContext.sweepableRatio,
+        maxWithdrawalsPerPayload: DEFAULT_CHAIN_SPEC.maxWithdrawalsPerPayload,
+        cycleDurationSeconds: sampleSweepContext.cycleDurationSeconds,
+        confidence: sampleSweepContext.confidence,
+        sampledAt: sampleSweepContext.sampledAt,
+        nextWatchedSweep,
       },
       validators,
       proposals: [

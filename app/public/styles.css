@@ -1205,7 +1205,7 @@ tr.clickable:hover td {
 
 .val-kpis {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 14px;
 }
 
@@ -1236,6 +1236,70 @@ tr.clickable:hover td {
 .val-meta > div {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+/* Withdrawal Sweep Forecast */
+.sweep-forecast {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 11px 13px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sweep-forecast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.sweep-forecast-fleet {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+}
+
+.sweep-forecast-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.sweep-val-link {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--gold);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sweep-val-link:hover {
+  text-decoration: underline;
+}
+
+.sweep-track {
+  height: 6px;
+}
+
+.sweep-fill {
+  background: var(--gold);
+}
+
+.sweep-meta {
+  font-size: 11.5px;
 }
 
 /* Forms */
@@ -1344,7 +1408,8 @@ input:focus {
 
 /* Responsive Breakpoints */
 @media (max-width: 1180px) {
-  .kpi-grid {
+  .kpi-grid,
+  .val-kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -1414,10 +1479,6 @@ input:focus {
   .val-kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 14px;
-  }
-
-  .val-kpi-delta {
-    grid-column: 1 / -1;
   }
 
   .val-meta {

@@ -37,3 +37,5 @@ lines added since the last Update as that version's summary.
 - Add external dead-man's-switch heartbeat monitoring, validator grouping, explicit stale-data warnings, and GitHub Actions CI
 - Release PocketWatch v1.0.3
 - Detect consensus client versions from Prometheus metrics when Beacon API is unset and refresh GitHub release checks hourly with ETag caching
+- Estimate next automatic withdrawal sweep timing per validator from live Beacon sweep cursor and sampled registry density
+- Support Prysm strict validator probes, non-blocking sweep sampling, and clearer missing-Beacon-API guidance on Validators tab

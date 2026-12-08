@@ -213,6 +213,7 @@ export function createApp({
       node: null,
       finality: null,
       syncCommittee: { watchedInCommittee: [] },
+      withdrawalSweep: null,
       validators: [],
       proposals: store.getState().history.proposals,
       withdrawals: store.getState().history.withdrawals,

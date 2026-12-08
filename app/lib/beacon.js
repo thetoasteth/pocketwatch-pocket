@@ -5,6 +5,11 @@ export const DEFAULT_CHAIN_SPEC = {
   secondsPerSlot: 12,
   slotsPerEpoch: 32,
   epochsPerSyncCommitteePeriod: 256,
+  maxWithdrawalsPerPayload: 16,
+  maxValidatorsPerWithdrawalsSweep: 16384,
+  maxEffectiveBalanceGwei: 32_000_000_000,
+  maxEffectiveBalanceElectraGwei: 2_048_000_000_000,
+  maxPendingPartialsPerWithdrawalsSweep: 8,
   configName: "mainnet",
   depositChainId: 1,
   currencySymbol: "ETH",
@@ -13,6 +18,16 @@ export const DEFAULT_CHAIN_SPEC = {
 const MAINNET_GENESIS_TIME = 1606824023;
 const DEFAULT_TIMEOUT_MS = 8000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_BLOCK_PROPOSAL_RATE = 0.99;
+const SWEEP_CURSOR_REFRESH_MS = 2 * 60 * 1000;
+const REGISTRY_PROBE_TTL_MS = 6 * 3600 * 1000;
+const REGISTRY_PROBE_RETRY_MS = 15 * 60 * 1000;
+const REGISTRY_PROBE_WAIT_MS = 2500;
+const COARSE_REGISTRY_PROBES = [
+  0, 16, 64, 256, 1024, 4096, 16384, 65536, 150000, 300000, 500000, 750000,
+  1000000, 1250000, 1500000, 1750000, 2000000, 2250000, 2500000, 3000000,
+  3500000, 4000000, 5000000, 6000000, 8000000, 12000000,
+];
 
 // Altair+ consensus protocol attestation reward weights (total attestation weight = 54)
 const TIMELY_SOURCE_WEIGHT = 14;
@@ -34,6 +49,26 @@ export function parseChainSpec(rawSpec = {}) {
     data.EPOCHS_PER_SYNC_COMMITTEE_PERIOD,
     DEFAULT_CHAIN_SPEC.epochsPerSyncCommitteePeriod,
   );
+  const maxWithdrawalsPerPayload = positiveInt(
+    data.MAX_WITHDRAWALS_PER_PAYLOAD,
+    DEFAULT_CHAIN_SPEC.maxWithdrawalsPerPayload,
+  );
+  const maxValidatorsPerWithdrawalsSweep = positiveInt(
+    data.MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP,
+    DEFAULT_CHAIN_SPEC.maxValidatorsPerWithdrawalsSweep,
+  );
+  const maxEffectiveBalanceGwei = positiveInt(
+    data.MAX_EFFECTIVE_BALANCE,
+    DEFAULT_CHAIN_SPEC.maxEffectiveBalanceGwei,
+  );
+  const maxEffectiveBalanceElectraGwei = positiveInt(
+    data.MAX_EFFECTIVE_BALANCE_ELECTRA,
+    DEFAULT_CHAIN_SPEC.maxEffectiveBalanceElectraGwei,
+  );
+  const maxPendingPartialsPerWithdrawalsSweep = positiveInt(
+    data.MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP,
+    DEFAULT_CHAIN_SPEC.maxPendingPartialsPerWithdrawalsSweep,
+  );
   const configName =
     String(data.CONFIG_NAME || data.PRESET_BASE || DEFAULT_CHAIN_SPEC.configName).trim() ||
     DEFAULT_CHAIN_SPEC.configName;
@@ -44,6 +79,11 @@ export function parseChainSpec(rawSpec = {}) {
     secondsPerSlot,
     slotsPerEpoch,
     epochsPerSyncCommitteePeriod,
+    maxWithdrawalsPerPayload,
+    maxValidatorsPerWithdrawalsSweep,
+    maxEffectiveBalanceGwei,
+    maxEffectiveBalanceElectraGwei,
+    maxPendingPartialsPerWithdrawalsSweep,
     configName,
     depositChainId,
     currencySymbol: isGnosis ? "mGNO" : "ETH",
@@ -324,6 +364,512 @@ export function computeRewardStats(
   };
 }
 
+function parseFiniteEpoch(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const s = String(raw).trim();
+  if (s === "18446744073709551615") return null;
+  const n = Number(s);
+  return Number.isInteger(n) && n >= 0 && n < 1e12 ? n : null;
+}
+
+export function extractSweepCursorFromWithdrawals(
+  withdrawals = [],
+  { totalValidators = null, maxValidatorsPerSweep = DEFAULT_CHAIN_SPEC.maxValidatorsPerWithdrawalsSweep } = {},
+) {
+  if (!Array.isArray(withdrawals) || withdrawals.length === 0) return null;
+  const indices = withdrawals
+    .map((w) => Number(w?.validator_index))
+    .filter((n) => Number.isInteger(n) && n >= 0);
+  if (indices.length === 0) return null;
+
+  const lastIdx = indices[indices.length - 1];
+  let tailStart = indices.length - 1;
+  let totalSpan = 0;
+
+  // Walk backward from the end of execution_payload.withdrawals to isolate the
+  // monotonic automatic sweep tail (ignoring any leading EIP-7002 pending partials).
+  for (let i = indices.length - 2; i >= 0; i -= 1) {
+    const prev = indices[i];
+    const curr = indices[i + 1];
+    let step = 0;
+    if (curr > prev) {
+      step = curr - prev;
+    } else if (
+      curr < prev &&
+      Number.isInteger(totalValidators) &&
+      totalValidators > prev &&
+      totalValidators - prev + curr < maxValidatorsPerSweep
+    ) {
+      step = totalValidators - prev + curr;
+    } else {
+      break;
+    }
+    if (step <= 0 || totalSpan + step >= maxValidatorsPerSweep) {
+      break;
+    }
+    totalSpan += step;
+    tailStart = i;
+  }
+
+  return {
+    validatorIndex: lastIdx,
+    firstSweepIndex: indices[tailStart],
+    sweepCount: indices.length - tailStart,
+    totalWithdrawals: indices.length,
+    indexSpan: totalSpan,
+  };
+}
+
+export function isValidatorSweepEligibleForSampling(
+  item,
+  currentEpoch = 0,
+  spec = DEFAULT_CHAIN_SPEC,
+) {
+  if (!item || typeof item !== "object") return false;
+  const creds = item.validator?.withdrawal_credentials || "";
+  const prefix = classifyWithdrawalPrefix(creds).code;
+  if (prefix !== "0x01" && prefix !== "0x02") return false;
+
+  const status = String(item.status || "").toLowerCase();
+  const balanceGwei = Number(item.balance || 0);
+  const effectiveGwei = Number(item.validator?.effective_balance || 0);
+  if (!Number.isFinite(balanceGwei) || balanceGwei <= 0) return false;
+  if (status === "withdrawal_done") return false;
+
+  const withdrawableEpoch = parseFiniteEpoch(item.validator?.withdrawable_epoch);
+  if (
+    status === "withdrawal_possible" ||
+    (withdrawableEpoch !== null && Number.isFinite(currentEpoch) && withdrawableEpoch <= currentEpoch)
+  ) {
+    return true;
+  }
+
+  const maxEff01 = positiveInt(spec?.maxEffectiveBalanceGwei, DEFAULT_CHAIN_SPEC.maxEffectiveBalanceGwei);
+  const maxEff02 = positiveInt(
+    spec?.maxEffectiveBalanceElectraGwei,
+    DEFAULT_CHAIN_SPEC.maxEffectiveBalanceElectraGwei,
+  );
+
+  if (prefix === "0x01") {
+    if (effectiveGwei < maxEff01) return false;
+    if (status === "active_ongoing") return balanceGwei >= maxEff01;
+    return balanceGwei > maxEff01;
+  }
+
+  if (prefix === "0x02") {
+    if (effectiveGwei < maxEff02) return false;
+    if (status === "active_ongoing") return balanceGwei >= maxEff02;
+    return balanceGwei > maxEff02;
+  }
+
+  return false;
+}
+
+export function classifyValidatorSweepEligibility(
+  validator,
+  currentEpoch = 0,
+  spec = DEFAULT_CHAIN_SPEC,
+) {
+  const status = String(validator?.status || "unknown").toLowerCase();
+  const code =
+    validator?.withdrawalType?.code ||
+    classifyWithdrawalPrefix(validator?.withdrawalCredentials).code;
+  const balanceGwei = Number(validator?.balanceGwei ?? Math.round((validator?.balanceEth || 0) * 1e9));
+  const effectiveGwei = Number(
+    validator?.effectiveBalanceGwei ?? Math.round((validator?.effectiveBalanceEth || 0) * 1e9),
+  );
+  const withdrawableEpoch = parseFiniteEpoch(validator?.withdrawableEpoch);
+  const maxEff01 = positiveInt(spec?.maxEffectiveBalanceGwei, DEFAULT_CHAIN_SPEC.maxEffectiveBalanceGwei);
+  const maxEff02 = positiveInt(
+    spec?.maxEffectiveBalanceElectraGwei,
+    DEFAULT_CHAIN_SPEC.maxEffectiveBalanceElectraGwei,
+  );
+
+  if (code !== "0x01" && code !== "0x02") {
+    return {
+      eligible: false,
+      kind: "none",
+      reason: "bls_credentials",
+      sweepableExcessGwei: 0,
+      waitUntilEpoch: null,
+      partialBeforeExit: false,
+    };
+  }
+
+  if (status === "withdrawal_done" || (status === "withdrawal_possible" && balanceGwei <= 0)) {
+    return {
+      eligible: false,
+      kind: "none",
+      reason: "withdrawn",
+      sweepableExcessGwei: 0,
+      waitUntilEpoch: null,
+      partialBeforeExit: false,
+    };
+  }
+
+  if (
+    status === "withdrawal_possible" ||
+    (withdrawableEpoch !== null && Number.isFinite(currentEpoch) && withdrawableEpoch <= currentEpoch && balanceGwei > 0)
+  ) {
+    return {
+      eligible: true,
+      kind: "full",
+      reason: "withdrawable",
+      sweepableExcessGwei: Math.max(0, balanceGwei),
+      waitUntilEpoch: null,
+      partialBeforeExit: false,
+    };
+  }
+
+  if (status === "exited_unslashed" || status === "exited_slashed") {
+    return {
+      eligible: true,
+      kind: "full",
+      reason: "awaiting_withdrawable_epoch",
+      sweepableExcessGwei: Math.max(0, balanceGwei),
+      waitUntilEpoch: withdrawableEpoch,
+      partialBeforeExit: false,
+    };
+  }
+
+  const partialCap = code === "0x02" ? maxEff02 : maxEff01;
+
+  if (status === "active_exiting" || status === "active_slashed") {
+    const canPartialNow = effectiveGwei >= partialCap && balanceGwei > partialCap;
+    return {
+      eligible: true,
+      kind: "full",
+      reason: "awaiting_withdrawable_epoch",
+      sweepableExcessGwei: Math.max(0, balanceGwei),
+      waitUntilEpoch: withdrawableEpoch,
+      partialBeforeExit: canPartialNow,
+      partialExcessGwei: canPartialNow ? Math.max(0, balanceGwei - partialCap) : 0,
+    };
+  }
+
+  if (status === "pending_initialized" || status === "pending_queued") {
+    if (effectiveGwei >= partialCap && balanceGwei > partialCap) {
+      return {
+        eligible: true,
+        kind: "partial",
+        reason: "excess_balance",
+        sweepableExcessGwei: Math.max(0, balanceGwei - partialCap),
+        waitUntilEpoch: null,
+        partialBeforeExit: false,
+      };
+    }
+    return {
+      eligible: false,
+      kind: "none",
+      reason: "pending",
+      sweepableExcessGwei: 0,
+      waitUntilEpoch: null,
+      partialBeforeExit: false,
+    };
+  }
+
+  if (code === "0x02") {
+    if (effectiveGwei >= maxEff02) {
+      return {
+        eligible: true,
+        kind: "partial",
+        reason: "active_compounding_cap",
+        sweepableExcessGwei: Math.max(0, balanceGwei - maxEff02),
+        waitUntilEpoch: null,
+        partialBeforeExit: false,
+      };
+    }
+    return {
+      eligible: false,
+      kind: "compounding",
+      reason: "compounding",
+      sweepableExcessGwei: 0,
+      waitUntilEpoch: null,
+      partialBeforeExit: false,
+    };
+  }
+
+  if (effectiveGwei < maxEff01) {
+    return {
+      eligible: false,
+      kind: "none",
+      reason: "below_max_effective_balance",
+      sweepableExcessGwei: 0,
+      waitUntilEpoch: null,
+      partialBeforeExit: false,
+    };
+  }
+
+  return {
+    eligible: true,
+    kind: "partial",
+    reason: "active_partial",
+    sweepableExcessGwei: Math.max(0, balanceGwei - maxEff01),
+    waitUntilEpoch: null,
+    partialBeforeExit: false,
+  };
+}
+
+function intervalOverlap(aStart, aEnd, bStart, bEnd) {
+  const lo = Math.max(aStart, bStart);
+  const hi = Math.min(aEnd, bEnd);
+  return hi > lo ? hi - lo : 0;
+}
+
+export function computeSweepCycleSeconds({
+  totalValidators,
+  densityBins = null,
+  sweepableRatio = null,
+  spec = DEFAULT_CHAIN_SPEC,
+  proposalRate = DEFAULT_BLOCK_PROPOSAL_RATE,
+} = {}) {
+  if (!Number.isFinite(totalValidators) || totalValidators <= 0) return null;
+  const maxW = positiveInt(spec?.maxWithdrawalsPerPayload, DEFAULT_CHAIN_SPEC.maxWithdrawalsPerPayload);
+  const maxScan = positiveInt(
+    spec?.maxValidatorsPerWithdrawalsSweep,
+    DEFAULT_CHAIN_SPEC.maxValidatorsPerWithdrawalsSweep,
+  );
+  const secondsPerSlot = positiveInt(spec?.secondsPerSlot, DEFAULT_CHAIN_SPEC.secondsPerSlot);
+  const effRate = Number.isFinite(proposalRate) && proposalRate > 0.1 ? proposalRate : DEFAULT_BLOCK_PROPOSAL_RATE;
+
+  let cycleBlocks = 0;
+  if (Array.isArray(densityBins) && densityBins.length > 0) {
+    const binWidth = totalValidators / densityBins.length;
+    for (const rawRatio of densityBins) {
+      const r = Math.max(0, Math.min(1, Number(rawRatio) || 0));
+      cycleBlocks += Math.max((binWidth * r) / maxW, binWidth / maxScan);
+    }
+  } else {
+    const r = Math.max(0, Math.min(1, Number.isFinite(sweepableRatio) ? sweepableRatio : 1));
+    cycleBlocks = Math.max((totalValidators * r) / maxW, totalValidators / maxScan);
+  }
+  const cycleSlots = Math.max(1, Math.round(cycleBlocks / effRate));
+  return {
+    cycleBlocks,
+    cycleSlots,
+    cycleDurationSeconds: cycleSlots * secondsPerSlot,
+  };
+}
+
+export function computeSweepArcEstimate({
+  cursorIndex,
+  targetIndex,
+  totalValidators,
+  densityBins = null,
+  sweepableRatio = null,
+  spec = DEFAULT_CHAIN_SPEC,
+  proposalRate = DEFAULT_BLOCK_PROPOSAL_RATE,
+} = {}) {
+  if (
+    !Number.isFinite(cursorIndex) ||
+    !Number.isFinite(targetIndex) ||
+    !Number.isFinite(totalValidators) ||
+    totalValidators <= 0
+  ) {
+    return null;
+  }
+
+  const effectiveTotal = Math.max(Math.round(totalValidators), targetIndex + 1, cursorIndex + 1);
+  let indexDistance = targetIndex - cursorIndex;
+  if (indexDistance <= 0) indexDistance += effectiveTotal;
+
+  const maxW = positiveInt(spec?.maxWithdrawalsPerPayload, DEFAULT_CHAIN_SPEC.maxWithdrawalsPerPayload);
+  const maxScan = positiveInt(
+    spec?.maxValidatorsPerWithdrawalsSweep,
+    DEFAULT_CHAIN_SPEC.maxValidatorsPerWithdrawalsSweep,
+  );
+  const secondsPerSlot = positiveInt(spec?.secondsPerSlot, DEFAULT_CHAIN_SPEC.secondsPerSlot);
+  const effRate = Number.isFinite(proposalRate) && proposalRate > 0.1 ? proposalRate : DEFAULT_BLOCK_PROPOSAL_RATE;
+
+  const segments =
+    targetIndex > cursorIndex
+      ? [[cursorIndex, targetIndex]]
+      : [
+          [cursorIndex, effectiveTotal],
+          [0, targetIndex],
+        ];
+
+  let sweepableAhead = 0;
+  let blocksAhead = 0;
+  let cycleBlocks = 0;
+
+  if (Array.isArray(densityBins) && densityBins.length > 0) {
+    const binCount = densityBins.length;
+    const binWidth = effectiveTotal / binCount;
+    for (let b = 0; b < binCount; b += 1) {
+      const bStart = b * binWidth;
+      const bEnd = (b + 1) * binWidth;
+      const r = Math.max(0, Math.min(1, Number(densityBins[b]) || 0));
+      cycleBlocks += Math.max((binWidth * r) / maxW, binWidth / maxScan);
+
+      let overlap = 0;
+      for (const [sStart, sEnd] of segments) {
+        overlap += intervalOverlap(bStart, bEnd, sStart, sEnd);
+      }
+      if (overlap > 0) {
+        const expectedSweepable = overlap * r;
+        sweepableAhead += expectedSweepable;
+        blocksAhead += Math.max(expectedSweepable / maxW, overlap / maxScan);
+      }
+    }
+  } else {
+    const r = Math.max(0, Math.min(1, Number.isFinite(sweepableRatio) ? sweepableRatio : 1));
+    sweepableAhead = indexDistance * r;
+    blocksAhead = Math.max(sweepableAhead / maxW, indexDistance / maxScan);
+    cycleBlocks = Math.max((effectiveTotal * r) / maxW, effectiveTotal / maxScan);
+  }
+
+  const slotsFromCursor = Math.max(1, Math.round(blocksAhead / effRate));
+  const cycleSlots = Math.max(1, Math.round(cycleBlocks / effRate));
+  const progressPct = Math.max(
+    0,
+    Math.min(100, Math.round(((cycleSlots - Math.min(slotsFromCursor, cycleSlots)) / cycleSlots) * 1000) / 10),
+  );
+
+  return {
+    indexDistance,
+    sweepableAhead,
+    blocksAhead,
+    slotsFromCursor,
+    cycleSlots,
+    cycleDurationSeconds: cycleSlots * secondsPerSlot,
+    progressPct,
+  };
+}
+
+export function estimateValidatorNextSweep({
+  validator,
+  sweepContext = null,
+  currentEpoch = 0,
+  headSlot = 0,
+  genesisTime = MAINNET_GENESIS_TIME,
+  nowMs = Date.now(),
+  spec = DEFAULT_CHAIN_SPEC,
+} = {}) {
+  const eligibility = classifyValidatorSweepEligibility(validator, currentEpoch, spec);
+  const baseCycleSeconds = sweepContext?.cycleDurationSeconds ?? null;
+
+  if (!eligibility.eligible) {
+    return {
+      eligible: false,
+      kind: eligibility.kind,
+      reason: eligibility.reason,
+      etaSeconds: null,
+      etaTimestamp: null,
+      estimatedSlot: null,
+      estimatedEpoch: null,
+      validatorsAhead: null,
+      indexDistance: null,
+      progressPct: null,
+      sweepableExcessEth: 0,
+      cycleDurationSeconds: baseCycleSeconds,
+      confidence: null,
+    };
+  }
+
+  const targetIndex = Number(validator?.index);
+  if (
+    !sweepContext ||
+    !Number.isInteger(targetIndex) ||
+    targetIndex < 0 ||
+    !Number.isInteger(sweepContext.cursorValidatorIndex) ||
+    !Number.isInteger(sweepContext.cursorSlot) ||
+    !Number.isFinite(sweepContext.totalValidators) ||
+    sweepContext.totalValidators <= 0
+  ) {
+    return {
+      eligible: true,
+      kind: eligibility.kind,
+      reason: "estimating",
+      etaSeconds: null,
+      etaTimestamp: null,
+      estimatedSlot: null,
+      estimatedEpoch: null,
+      validatorsAhead: null,
+      indexDistance: null,
+      progressPct: null,
+      sweepableExcessEth: eligibility.sweepableExcessGwei / 1e9,
+      cycleDurationSeconds: baseCycleSeconds,
+      confidence: null,
+    };
+  }
+
+  const secondsPerSlot = positiveInt(spec?.secondsPerSlot, DEFAULT_CHAIN_SPEC.secondsPerSlot);
+  const slotsPerEpoch = positiveInt(spec?.slotsPerEpoch, DEFAULT_CHAIN_SPEC.slotsPerEpoch);
+  const arc = computeSweepArcEstimate({
+    cursorIndex: sweepContext.cursorValidatorIndex,
+    targetIndex,
+    totalValidators: sweepContext.totalValidators,
+    densityBins: sweepContext.densityBins,
+    sweepableRatio: sweepContext.sweepableRatio,
+    spec,
+  });
+
+  if (!arc) {
+    return {
+      eligible: true,
+      kind: eligibility.kind,
+      reason: "estimating",
+      etaSeconds: null,
+      etaTimestamp: null,
+      estimatedSlot: null,
+      estimatedEpoch: null,
+      validatorsAhead: null,
+      indexDistance: null,
+      progressPct: null,
+      sweepableExcessEth: eligibility.sweepableExcessGwei / 1e9,
+      cycleDurationSeconds: baseCycleSeconds,
+      confidence: null,
+    };
+  }
+
+  let estimatedSlot = sweepContext.cursorSlot + arc.slotsFromCursor;
+  let effectiveKind = eligibility.kind;
+  let effectiveReason = eligibility.reason;
+  let effectiveExcessGwei = eligibility.sweepableExcessGwei;
+
+  if (eligibility.waitUntilEpoch !== null) {
+    const minSlot = eligibility.waitUntilEpoch * slotsPerEpoch;
+    if (estimatedSlot < minSlot) {
+      if (eligibility.partialBeforeExit) {
+        effectiveKind = "partial";
+        effectiveReason = "active_partial";
+        effectiveExcessGwei = eligibility.partialExcessGwei || 0;
+      } else {
+        const extraCycles = Math.ceil((minSlot - estimatedSlot) / arc.cycleSlots);
+        estimatedSlot += extraCycles * arc.cycleSlots;
+      }
+    }
+  }
+
+  const remainingSlots = Math.max(0, estimatedSlot - headSlot);
+  const headSlotTimeMs = (genesisTime + headSlot * secondsPerSlot) * 1000;
+  const etaTimestampMs = (genesisTime + estimatedSlot * secondsPerSlot) * 1000;
+  // Use wall-clock difference when headSlot matches real time; fall back to slot delta
+  // when headSlot is synthetic/historical or the node is lagging.
+  const isNearLiveHead =
+    Number.isFinite(nowMs) && Math.abs(nowMs - headSlotTimeMs) <= 10 * 60 * 1000;
+  const etaSeconds = isNearLiveHead
+    ? Math.max(0, Math.round((etaTimestampMs - nowMs) / 1000))
+    : remainingSlots * secondsPerSlot;
+
+  return {
+    eligible: true,
+    kind: effectiveKind,
+    reason: effectiveReason,
+    etaSeconds,
+    etaTimestamp: new Date(etaTimestampMs).toISOString(),
+    estimatedSlot,
+    estimatedEpoch: Math.floor(estimatedSlot / slotsPerEpoch),
+    validatorsAhead: Math.max(0, Math.round(arc.sweepableAhead)),
+    indexDistance: arc.indexDistance,
+    progressPct: arc.progressPct,
+    sweepableExcessEth: effectiveExcessGwei / 1e9,
+    cycleDurationSeconds: arc.cycleDurationSeconds,
+    confidence: sweepContext.confidence || "medium",
+  };
+}
+
 export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
   let cachedBaseUrl = null;
   let cachedGenesisTime = null;
@@ -331,6 +877,11 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
   let lastRewardsPollKey = null;
   let lastObservedHeadSlot = null;
   let lastDutyEpoch = null;
+  let cachedSweepCursor = null;
+  let lastSweepCursorAttemptMs = 0;
+  let cachedRegistryProfile = null;
+  let lastRegistryProbeAttemptMs = 0;
+  let registryProbeInFlight = null;
   const lastObservedBalanceByIndex = new Map();
 
   function resetCachesForUrl(baseUrl) {
@@ -341,8 +892,241 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
       lastRewardsPollKey = null;
       lastObservedHeadSlot = null;
       lastDutyEpoch = null;
+      cachedSweepCursor = null;
+      lastSweepCursorAttemptMs = 0;
+      cachedRegistryProfile = null;
+      lastRegistryProbeAttemptMs = 0;
+      registryProbeInFlight = null;
       lastObservedBalanceByIndex.clear();
     }
+  }
+
+  async function probeValidatorBatch(baseUrl, ids) {
+    const unique = [...new Set(ids.filter((n) => Number.isInteger(n) && n >= 0))].sort(
+      (a, b) => a - b,
+    );
+    if (unique.length === 0) return { valid: false, presentSet: new Set(), items: [] };
+    const requestedSet = new Set(unique);
+    const query = unique.map((id) => `id=${id}`).join("&");
+    const res = await fetchImpl(`${baseUrl}/eth/v1/beacon/states/head/validators?${query}`);
+    const data = Array.isArray(res?.data) ? res.data : null;
+    if (!data) return { valid: false, presentSet: new Set(), items: [] };
+    const presentSet = new Set();
+    for (const item of data) {
+      const idx = Number(item?.index);
+      // If the endpoint ignores ?id= filtering and returns unrequested validators, abort cleanly.
+      if (!Number.isInteger(idx) || !requestedSet.has(idx)) {
+        return { valid: false, presentSet: new Set(), items: [] };
+      }
+      presentSet.add(idx);
+    }
+    return { valid: true, presentSet, items: data };
+  }
+
+  async function probeSingleValidatorExists(baseUrl, id) {
+    try {
+      const res = await fetchImpl(`${baseUrl}/eth/v1/beacon/states/head/validators/${id}`);
+      const returnedIdx = Number(res?.data?.index);
+      return Number.isInteger(returnedIdx) && returnedIdx === id;
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 400) return false;
+      throw err;
+    }
+  }
+
+  async function probeTotalValidatorsSingleId(baseUrl, minKnownIndex = 0) {
+    let lo = Math.max(0, Math.floor(minKnownIndex));
+    if (!(await probeSingleValidatorExists(baseUrl, lo))) {
+      if (lo === 0 || !(await probeSingleValidatorExists(baseUrl, 0))) return null;
+      lo = 0;
+    }
+
+    let step = lo > 0 ? Math.max(65536, Math.round(lo / 4)) : 65536;
+    let hi = null;
+    for (let i = 0; i < 12; i += 1) {
+      const candidate = lo + step;
+      if (await probeSingleValidatorExists(baseUrl, candidate)) {
+        lo = candidate;
+        step *= 2;
+      } else {
+        hi = candidate;
+        break;
+      }
+    }
+    if (hi === null) return null;
+
+    for (let i = 0; i < 16 && hi - lo > 500; i += 1) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (mid <= lo || mid >= hi) break;
+      if (await probeSingleValidatorExists(baseUrl, mid)) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+
+    const totalValidators = hi === lo + 1 ? lo + 1 : Math.max(lo + 1, Math.round((lo + hi) / 2));
+    return { lo, hi, totalValidators };
+  }
+
+  async function probeRegistrySweepProfile(baseUrl, { currentEpoch, spec, minKnownIndex = 0 }) {
+    let lo = 0;
+    let hi = null;
+    let totalValidators = null;
+
+    // 1. Try fast single-request batch bracket probe; if the Beacon node rejects out-of-range
+    // indices with HTTP 400 (e.g. Prysm), fall back to single-ID binary search.
+    let batchBracketSucceeded = false;
+    try {
+      const coarse = await probeValidatorBatch(baseUrl, COARSE_REGISTRY_PROBES);
+      if (coarse.valid && coarse.presentSet.has(0)) {
+        for (const id of COARSE_REGISTRY_PROBES) {
+          if (coarse.presentSet.has(id)) {
+            lo = id;
+          } else if (id > lo) {
+            hi = id;
+            break;
+          }
+        }
+
+        let expandSteps = 0;
+        while (hi === null && expandSteps < 4) {
+          expandSteps += 1;
+          const nextProbes = [lo * 2, lo * 3, lo * 4];
+          const ext = await probeValidatorBatch(baseUrl, [0, ...nextProbes]);
+          if (!ext.valid) {
+            hi = null;
+            break;
+          }
+          for (const id of nextProbes) {
+            if (ext.presentSet.has(id)) {
+              lo = id;
+            } else {
+              hi = id;
+              break;
+            }
+          }
+        }
+
+        if (hi !== null) {
+          for (let round = 0; round < 2 && hi - lo > 500; round += 1) {
+            const span = hi - lo;
+            const steps = Math.min(32, span - 1);
+            if (steps <= 0) break;
+            const probes = [];
+            for (let k = 1; k <= steps; k += 1) {
+              const candidate = lo + Math.floor((k * span) / (steps + 1));
+              if (candidate > lo && candidate < hi) probes.push(candidate);
+            }
+            if (probes.length === 0) break;
+            const refined = await probeValidatorBatch(baseUrl, probes);
+            if (!refined.valid) break;
+            const sortedProbes = [...new Set(probes)].sort((a, b) => a - b);
+            let nextLo = lo;
+            let nextHi = hi;
+            for (const id of sortedProbes) {
+              if (refined.presentSet.has(id)) {
+                nextLo = id;
+              } else {
+                nextHi = id;
+                break;
+              }
+            }
+            lo = nextLo;
+            hi = nextHi;
+          }
+
+          if (hi - lo > 1 && hi - lo <= 32) {
+            const exactProbes = [];
+            for (let id = lo + 1; id < hi; id += 1) exactProbes.push(id);
+            const exactRes = await probeValidatorBatch(baseUrl, exactProbes);
+            if (exactRes.valid) {
+              for (const id of exactProbes) {
+                if (exactRes.presentSet.has(id)) lo = id;
+                else {
+                  hi = id;
+                  break;
+                }
+              }
+            }
+          }
+
+          totalValidators = hi === lo + 1 ? lo + 1 : Math.max(lo + 1, Math.round((lo + hi) / 2));
+          batchBracketSucceeded = true;
+        }
+      }
+    } catch (err) {
+      if (err?.status !== 400 && err?.status !== 404) {
+        return null;
+      }
+    }
+
+    if (!batchBracketSucceeded) {
+      const single = await probeTotalValidatorsSingleId(baseUrl, minKnownIndex).catch(() => null);
+      if (!single) return null;
+      lo = single.lo;
+      hi = single.hi;
+      totalValidators = single.totalValidators;
+    }
+
+    // 2. Stratified sample across [0, lo] (strictly <= confirmed upper index so strict
+    // Beacon nodes like Prysm never reject any sampled ID as out of range).
+    const maxSampleIdx = Math.max(0, Math.min(lo, totalValidators - 1));
+    const sampleSpan = maxSampleIdx + 1;
+    const sampleTarget = Math.min(80, sampleSpan);
+    const sampleIds = [];
+    for (let k = 0; k < sampleTarget; k += 1) {
+      sampleIds.push(Math.min(maxSampleIdx, Math.floor(((k + 0.5) * sampleSpan) / sampleTarget)));
+    }
+    const uniqueSampleIds = [...new Set(sampleIds)].sort((a, b) => a - b);
+    const sampleBatches = [];
+    for (let i = 0; i < uniqueSampleIds.length; i += 40) {
+      sampleBatches.push(uniqueSampleIds.slice(i, i + 40));
+    }
+
+    const sampleResponses = await Promise.all(
+      sampleBatches.map((batch) => probeValidatorBatch(baseUrl, batch)),
+    );
+    if (sampleResponses.some((r) => !r.valid)) return null;
+    const sampleItems = sampleResponses.flatMap((r) => r.items);
+    if (sampleItems.length === 0) return null;
+
+    const numBins = Math.min(16, sampleItems.length);
+    const binTotals = new Array(numBins).fill(0);
+    const binSweepable = new Array(numBins).fill(0);
+    let totalSweepable = 0;
+
+    for (const item of sampleItems) {
+      const idx = Number(item.index);
+      const bin = Math.min(numBins - 1, Math.floor((idx / totalValidators) * numBins));
+      binTotals[bin] += 1;
+      if (isValidatorSweepEligibleForSampling(item, currentEpoch, spec)) {
+        binSweepable[bin] += 1;
+        totalSweepable += 1;
+      }
+    }
+
+    const sweepableRatio = totalSweepable / sampleItems.length;
+    const densityBins = binTotals.map((count, i) =>
+      count > 0 ? binSweepable[i] / count : sweepableRatio,
+    );
+    const cycle = computeSweepCycleSeconds({
+      totalValidators,
+      densityBins,
+      sweepableRatio,
+      spec,
+    });
+
+    return {
+      totalValidators,
+      estimatedSweepableValidators: Math.round(totalValidators * sweepableRatio),
+      sweepableRatio,
+      densityBins,
+      sampleSize: sampleItems.length,
+      cycleDurationSeconds: cycle?.cycleDurationSeconds ?? null,
+      sampledAt: new Date().toISOString(),
+      confidence: sampleItems.length >= 32 ? "high" : "medium",
+    };
   }
 
   async function fetchWatchedValidators(baseUrl, watched) {
@@ -384,6 +1168,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
         node: null,
         finality: null,
         syncCommittee: { activeIndices: [], watchedInCommittee: [] },
+        withdrawalSweep: null,
         validators: [],
         proposals: store.getState().history.proposals,
         withdrawals: store.getState().history.withdrawals,
@@ -429,6 +1214,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
       const watched = store.getState().validators;
       let validators = [];
       let watchedInCommittee = [];
+      let withdrawalSweep = null;
 
       if (watched.length > 0) {
         const shouldCatchUpPrevEpoch =
@@ -546,7 +1332,28 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
         }
 
         const watchedSet = new Set(watchedIndices);
+        const updateSweepCursorFromBlock = (blk, fallbackSlot = null) => {
+          const withdrawals = blk?.data?.message?.body?.execution_payload?.withdrawals || [];
+          const blkSlot = Number(blk?.data?.message?.slot ?? fallbackSlot);
+          if (!Number.isInteger(blkSlot) || blkSlot < 0) return;
+          const extracted = extractSweepCursorFromWithdrawals(withdrawals, {
+            totalValidators: cachedRegistryProfile?.totalValidators ?? null,
+            maxValidatorsPerSweep: spec.maxValidatorsPerWithdrawalsSweep,
+          });
+          if (!extracted) return;
+          if (!cachedSweepCursor || blkSlot >= cachedSweepCursor.slot) {
+            cachedSweepCursor = {
+              slot: blkSlot,
+              validatorIndex: extracted.validatorIndex,
+              firstSweepIndex: extracted.firstSweepIndex,
+              sweepCount: extracted.sweepCount,
+              observedAt: new Date().toISOString(),
+            };
+          }
+        };
+
         const recordBlockWithdrawals = (blk, slot) => {
+          updateSweepCursorFromBlock(blk, slot);
           const withdrawals = blk?.data?.message?.body?.execution_payload?.withdrawals || [];
           for (const w of withdrawals) {
             if (watchedSet.has(String(w.validator_index))) {
@@ -665,6 +1472,105 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
         }
         lastObservedHeadSlot = headSlot;
 
+        // Refresh cached global sweep cursor and validator registry density profile periodically
+        // so we can estimate each watched validator's next withdrawal sweep with minimal API load.
+        const nowMs = Date.now();
+        const maxKnownIndex = Math.max(
+          0,
+          cachedSweepCursor?.validatorIndex ?? 0,
+          ...watchedIndices.map((idx) => Number(idx)).filter((n) => Number.isInteger(n) && n >= 0),
+        );
+        const needsRegistryProbe =
+          !syncData.is_syncing &&
+          !registryProbeInFlight &&
+          ((!cachedRegistryProfile &&
+            nowMs - lastRegistryProbeAttemptMs >= REGISTRY_PROBE_RETRY_MS) ||
+            (cachedRegistryProfile &&
+              nowMs - Date.parse(cachedRegistryProfile.sampledAt || 0) >= REGISTRY_PROBE_TTL_MS &&
+              nowMs - lastRegistryProbeAttemptMs >= REGISTRY_PROBE_RETRY_MS));
+
+        const needsCursorRefresh =
+          headSlot > 0 &&
+          (!cachedSweepCursor ||
+            (headSlot > cachedSweepCursor.slot &&
+              nowMs - lastSweepCursorAttemptMs >= SWEEP_CURSOR_REFRESH_MS));
+
+        if (needsRegistryProbe) {
+          lastRegistryProbeAttemptMs = nowMs;
+          const probeTargetUrl = baseUrl;
+          registryProbeInFlight = probeRegistrySweepProfile(baseUrl, {
+            currentEpoch,
+            spec,
+            minKnownIndex: maxKnownIndex,
+          })
+            .then((profile) => {
+              if (profile && cachedBaseUrl === probeTargetUrl) {
+                cachedRegistryProfile = profile;
+              }
+              return profile;
+            })
+            .catch(() => null)
+            .finally(() => {
+              registryProbeInFlight = null;
+            });
+        }
+
+        const waitWithCap = (promise, capMs) => {
+          if (!promise) return Promise.resolve(null);
+          let timer = null;
+          return Promise.race([
+            promise,
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve(null), capMs);
+              if (typeof timer.unref === "function") timer.unref();
+            }),
+          ]).finally(() => {
+            if (timer) clearTimeout(timer);
+          });
+        };
+
+        const [, headBlkRes] = await Promise.all([
+          registryProbeInFlight ? waitWithCap(registryProbeInFlight, REGISTRY_PROBE_WAIT_MS) : Promise.resolve(null),
+          needsCursorRefresh
+            ? (() => {
+                lastSweepCursorAttemptMs = nowMs;
+                return fetchImpl(`${baseUrl}/eth/v2/beacon/blocks/head`).catch(() => null);
+              })()
+            : Promise.resolve(null),
+        ]);
+
+        if (headBlkRes?.data) {
+          const blkSlot = Number(headBlkRes.data?.message?.slot ?? headSlot);
+          recordBlockWithdrawals(headBlkRes, Number.isInteger(blkSlot) ? blkSlot : headSlot);
+        }
+
+        const sweepContext =
+          cachedSweepCursor && cachedRegistryProfile
+            ? {
+                cursorValidatorIndex: cachedSweepCursor.validatorIndex,
+                cursorSlot: cachedSweepCursor.slot,
+                totalValidators: cachedRegistryProfile.totalValidators,
+                estimatedSweepableValidators: cachedRegistryProfile.estimatedSweepableValidators,
+                sweepableRatio: cachedRegistryProfile.sweepableRatio,
+                densityBins: cachedRegistryProfile.densityBins,
+                cycleDurationSeconds: cachedRegistryProfile.cycleDurationSeconds,
+                confidence: cachedRegistryProfile.confidence,
+                sampledAt: cachedRegistryProfile.sampledAt,
+              }
+            : cachedRegistryProfile
+              ? {
+                  cursorValidatorIndex: null,
+                  cursorSlot: null,
+                  totalValidators: cachedRegistryProfile.totalValidators,
+                  estimatedSweepableValidators: cachedRegistryProfile.estimatedSweepableValidators,
+                  sweepableRatio: cachedRegistryProfile.sweepableRatio,
+                  densityBins: cachedRegistryProfile.densityBins,
+                  cycleDurationSeconds: cachedRegistryProfile.cycleDurationSeconds,
+                  confidence: cachedRegistryProfile.confidence,
+                  sampledAt: cachedRegistryProfile.sampledAt,
+                }
+              : null;
+
         const state = store.getState();
         const withdrawalsByValidator = new Map();
         for (const w of state.history.withdrawals || []) {
@@ -683,6 +1589,8 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
           const recentAtt = attHistory.slice(-32);
           const effectivenessPct = computeEffectiveness(recentAtt);
           const rewardStats = computeRewardStats(balHistory, effectiveBalanceGwei, valWithdrawals);
+          const withdrawalType = classifyWithdrawalPrefix(item.validator?.withdrawal_credentials);
+          const withdrawableEpoch = item.validator?.withdrawable_epoch || null;
 
           let consecutiveMisses = 0;
           for (let i = attHistory.length - 1; i >= 0; i -= 1) {
@@ -690,7 +1598,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
             else break;
           }
 
-          return {
+          const validatorObj = {
             index: idx,
             pubkey: item.validator?.pubkey || "",
             group:
@@ -705,7 +1613,8 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
             slashed: Boolean(item.validator?.slashed),
             activationEpoch: item.validator?.activation_epoch || null,
             exitEpoch: item.validator?.exit_epoch || null,
-            withdrawalType: classifyWithdrawalPrefix(item.validator?.withdrawal_credentials),
+            withdrawableEpoch,
+            withdrawalType,
             withdrawalAddress: extractWithdrawalAddress(item.validator?.withdrawal_credentials),
             inSyncCommittee: syncSet.has(idx),
             effectivenessPct,
@@ -716,7 +1625,52 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
             delta7dEth: rewardStats.delta7dGwei !== null ? rewardStats.delta7dGwei / 1e9 : null,
             estimatedAprPct: rewardStats.estimatedAprPct,
           };
+
+          validatorObj.nextSweep = estimateValidatorNextSweep({
+            validator: validatorObj,
+            sweepContext,
+            currentEpoch,
+            headSlot,
+            genesisTime: effectiveGenesis,
+            nowMs,
+            spec,
+          });
+
+          return validatorObj;
         });
+
+        let nextWatchedSweep = null;
+        for (const v of validators) {
+          const ns = v.nextSweep;
+          if (!ns?.eligible || !Number.isFinite(ns.etaSeconds)) continue;
+          if (!nextWatchedSweep || ns.etaSeconds < nextWatchedSweep.etaSeconds) {
+            nextWatchedSweep = {
+              validatorIndex: v.index,
+              kind: ns.kind,
+              etaSeconds: ns.etaSeconds,
+              etaTimestamp: ns.etaTimestamp,
+              estimatedSlot: ns.estimatedSlot,
+              validatorsAhead: ns.validatorsAhead,
+              sweepableExcessEth: ns.sweepableExcessEth,
+            };
+          }
+        }
+
+        if (cachedSweepCursor && cachedRegistryProfile) {
+          withdrawalSweep = {
+            available: true,
+            cursorValidatorIndex: cachedSweepCursor.validatorIndex,
+            cursorSlot: cachedSweepCursor.slot,
+            totalValidators: cachedRegistryProfile.totalValidators,
+            estimatedSweepableValidators: cachedRegistryProfile.estimatedSweepableValidators,
+            sweepableRatio: Math.round(cachedRegistryProfile.sweepableRatio * 1000) / 1000,
+            maxWithdrawalsPerPayload: spec.maxWithdrawalsPerPayload,
+            cycleDurationSeconds: cachedRegistryProfile.cycleDurationSeconds,
+            confidence: cachedRegistryProfile.confidence,
+            sampledAt: cachedRegistryProfile.sampledAt,
+            nextWatchedSweep,
+          };
+        }
 
         store.save();
       }
@@ -745,6 +1699,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
         syncCommittee: {
           watchedInCommittee,
         },
+        withdrawalSweep,
         validators,
         proposals: store.getState().history.proposals,
         withdrawals: store.getState().history.withdrawals,
@@ -763,6 +1718,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
         node: null,
         finality: null,
         syncCommittee: { watchedInCommittee: [] },
+        withdrawalSweep: null,
         validators: [],
         proposals: store.getState().history.proposals,
         withdrawals: store.getState().history.withdrawals,

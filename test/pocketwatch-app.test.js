@@ -13,6 +13,10 @@ import {
   computeEffectiveness,
   computeRewardStats,
   parseChainSpec,
+  extractSweepCursorFromWithdrawals,
+  classifyValidatorSweepEligibility,
+  computeSweepArcEstimate,
+  estimateValidatorNextSweep,
   createBeaconClient,
 } from "../app/lib/beacon.js";
 import {
@@ -2075,5 +2079,426 @@ test("release checker revalidates after 1h using ETag and picks up newly publish
     assert.equal(r4.consensus.updateAvailable, true);
     assert.equal(calls.length, 3);
     assert.equal(calls[2].etag, '"etag-v733"');
+  });
+});
+
+test("withdrawal sweep cursor extraction and validator eligibility handle 0x01, 0x02, 0x00, wrap-around, and exited validators", () => {
+  // Leading EIP-7002 pending partial withdrawal (idx 900000) is separated from the automatic sweep tail
+  const cursor1 = extractSweepCursorFromWithdrawals(
+    [
+      { validator_index: "900000", amount: "1000000000" },
+      { validator_index: "120000", amount: "15000000" },
+      { validator_index: "120004", amount: "16000000" },
+      { validator_index: "120011", amount: "14000000" },
+    ],
+    { totalValidators: 2_000_000, maxValidatorsPerSweep: 16384 },
+  );
+  assert.equal(cursor1.validatorIndex, 120011);
+  assert.equal(cursor1.firstSweepIndex, 120000);
+  assert.equal(cursor1.sweepCount, 3);
+
+  // Wrap-around across registry boundary (totalValidators = 2,000,000)
+  const cursorWrap = extractSweepCursorFromWithdrawals(
+    [
+      { validator_index: "1999990", amount: "15000000" },
+      { validator_index: "1999998", amount: "15000000" },
+      { validator_index: "3", amount: "15000000" },
+      { validator_index: "9", amount: "15000000" },
+    ],
+    { totalValidators: 2_000_000, maxValidatorsPerSweep: 16384 },
+  );
+  assert.equal(cursorWrap.validatorIndex, 9);
+  assert.equal(cursorWrap.firstSweepIndex, 1999990);
+  assert.equal(cursorWrap.sweepCount, 4);
+
+  // Eligibility classification across credential types and statuses
+  const active01 = classifyValidatorSweepEligibility(
+    {
+      index: "500000",
+      status: "active_ongoing",
+      balanceGwei: 32_040_000_000,
+      effectiveBalanceGwei: 32_000_000_000,
+      withdrawalType: { code: "0x01" },
+    },
+    300000,
+  );
+  assert.equal(active01.eligible, true);
+  assert.equal(active01.kind, "partial");
+  assert.equal(active01.sweepableExcessGwei, 40_000_000);
+
+  const compounding02 = classifyValidatorSweepEligibility(
+    {
+      index: "1108455",
+      status: "active_ongoing",
+      balanceGwei: 64_180_000_000,
+      effectiveBalanceGwei: 64_000_000_000,
+      withdrawalType: { code: "0x02" },
+    },
+    300000,
+  );
+  assert.equal(compounding02.eligible, false);
+  assert.equal(compounding02.kind, "compounding");
+  assert.equal(compounding02.reason, "compounding");
+
+  const capped02 = classifyValidatorSweepEligibility(
+    {
+      index: "1108456",
+      status: "active_ongoing",
+      balanceGwei: 2_048_100_000_000,
+      effectiveBalanceGwei: 2_048_000_000_000,
+      withdrawalType: { code: "0x02" },
+    },
+    300000,
+  );
+  assert.equal(capped02.eligible, true);
+  assert.equal(capped02.kind, "partial");
+  assert.equal(capped02.sweepableExcessGwei, 100_000_000);
+
+  const legacy00 = classifyValidatorSweepEligibility(
+    {
+      index: "100",
+      status: "active_ongoing",
+      balanceGwei: 33_000_000_000,
+      effectiveBalanceGwei: 32_000_000_000,
+      withdrawalType: { code: "0x00" },
+    },
+    300000,
+  );
+  assert.equal(legacy00.eligible, false);
+  assert.equal(legacy00.reason, "bls_credentials");
+
+  const lowEff01 = classifyValidatorSweepEligibility(
+    {
+      index: "200",
+      status: "active_ongoing",
+      balanceGwei: 31_600_000_000,
+      effectiveBalanceGwei: 31_000_000_000,
+      withdrawalType: { code: "0x01" },
+    },
+    300000,
+  );
+  assert.equal(lowEff01.eligible, false);
+  assert.equal(lowEff01.reason, "below_max_effective_balance");
+
+  // Non-uniform density bins: first half 100% sweepable, second half 0% sweepable (scan-capped)
+  const arcFast = computeSweepArcEstimate({
+    cursorIndex: 1_000_000,
+    targetIndex: 1_500_000,
+    totalValidators: 2_000_000,
+    densityBins: [1, 0],
+    proposalRate: 1.0,
+  });
+  const arcSlow = computeSweepArcEstimate({
+    cursorIndex: 0,
+    targetIndex: 500_000,
+    totalValidators: 2_000_000,
+    densityBins: [1, 0],
+    proposalRate: 1.0,
+  });
+  assert.ok(arcFast.slotsFromCursor < 100, "empty half is fast (16,384 scan cap per block)");
+  assert.ok(arcSlow.slotsFromCursor > 30_000, "dense half takes ~500k/16 slots");
+
+  // Exited validator waiting for future withdrawable_epoch advances past withdrawable_epoch
+  const sweepContext = {
+    cursorValidatorIndex: 499_000,
+    cursorSlot: 9_600_000,
+    totalValidators: 1_000_000,
+    sweepableRatio: 0.5,
+    densityBins: [0.5, 0.5, 0.5, 0.5],
+    cycleDurationSeconds: Math.round((500_000 / 16 / 0.99) * 12),
+    confidence: "high",
+  };
+  const exitedEst = estimateValidatorNextSweep({
+    validator: {
+      index: "500000",
+      status: "exited_unslashed",
+      balanceGwei: 32_050_000_000,
+      effectiveBalanceGwei: 32_000_000_000,
+      withdrawalType: { code: "0x01" },
+      withdrawableEpoch: "300500",
+    },
+    sweepContext,
+    currentEpoch: 300000,
+    headSlot: 9_600_000,
+    genesisTime: 1606824023,
+  });
+  assert.equal(exitedEst.eligible, true);
+  assert.equal(exitedEst.kind, "full");
+  assert.ok(exitedEst.estimatedEpoch >= 300500);
+});
+
+test("Beacon client probes registry density, tracks head sweep cursor, and estimates next sweep end-to-end", async () => {
+  await withTempDir(async (dir) => {
+    const store = createStore({
+      dataDir: dir,
+      env: {
+        BEACON_API_URL: "http://100.64.0.10:5052",
+        VALIDATOR_INDICES: "25000, 75000, 90000",
+      },
+    });
+
+    const TOTAL_VALS = 100_000;
+    let headSlot = 9_600_100;
+    let probeRequests = 0;
+
+    const makeValidatorRecord = (idx) => {
+      if (idx === 90_000) {
+        return {
+          index: String(idx),
+          balance: "64120000000",
+          status: "active_ongoing",
+          validator: {
+            pubkey: "0x" + "22".repeat(48),
+            withdrawal_credentials:
+              "0x02000000000000000000000071c7656ec7ab88b098defb751b7401b5f6d8976f",
+            effective_balance: "64000000000",
+            slashed: false,
+            activation_epoch: "10000",
+            withdrawable_epoch: "18446744073709551615",
+          },
+        };
+      }
+      // Half of the registry (even indices, plus our watched 25000 & 75000) are active 0x01;
+      // odd indices are exited withdrawal_done.
+      const active = idx % 2 === 0;
+      return {
+        index: String(idx),
+        balance: active ? "32025000000" : "0",
+        status: active ? "active_ongoing" : "withdrawal_done",
+        validator: {
+          pubkey: "0x" + "11".repeat(48),
+          withdrawal_credentials:
+            "0x01000000000000000000000071c7656ec7ab88b098defb751b7401b5f6d8976f",
+          effective_balance: active ? "32000000000" : "0",
+          slashed: false,
+          activation_epoch: "10000",
+          withdrawable_epoch: active ? "18446744073709551615" : "50000",
+        },
+      };
+    };
+
+    const mockFetch = async (url, opts = {}) => {
+      const parsed = new URL(url);
+      const p = parsed.pathname;
+      if (p === "/eth/v1/node/syncing") {
+        return {
+          data: {
+            head_slot: String(headSlot),
+            sync_distance: "0",
+            is_syncing: false,
+            el_offline: false,
+          },
+        };
+      }
+      if (p === "/eth/v1/node/version") return { data: { version: "Lighthouse/v7.0.0" } };
+      if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
+        return { data: { current_justified: { epoch: "300002" }, finalized: { epoch: "300001" } } };
+      }
+      if (p === "/eth/v1/beacon/genesis") return { data: { genesis_time: "1606824023" } };
+      if (p === "/eth/v1/config/spec") {
+        return {
+          data: {
+            SECONDS_PER_SLOT: "12",
+            SLOTS_PER_EPOCH: "32",
+            MAX_WITHDRAWALS_PER_PAYLOAD: "16",
+            MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP: "16384",
+            MAX_EFFECTIVE_BALANCE: "32000000000",
+            MAX_EFFECTIVE_BALANCE_ELECTRA: "2048000000000",
+          },
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/validators") {
+        const ids = parsed.searchParams.getAll("id").map(Number);
+        // Count non-watched registry probe requests
+        if (!(ids.length === 3 && ids.includes(25000) && ids.includes(75000))) {
+          probeRequests += 1;
+        }
+        return {
+          data: ids
+            .filter((id) => Number.isInteger(id) && id >= 0 && id < TOTAL_VALS)
+            .map(makeValidatorRecord),
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
+      if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
+      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
+        return { data: { total_rewards: [] } };
+      }
+      if (p === "/eth/v2/beacon/blocks/head") {
+        return {
+          data: {
+            message: {
+              slot: String(headSlot),
+              body: {
+                execution_payload: {
+                  withdrawals: [
+                    { validator_index: "60000", amount: "12000000", address: "0x" + "aa".repeat(20) },
+                    { validator_index: "60002", amount: "12000000", address: "0x" + "aa".repeat(20) },
+                    { validator_index: "60004", amount: "12000000", address: "0x" + "aa".repeat(20) },
+                  ],
+                },
+              },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected mock URL ${p}`);
+    };
+
+    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const snap1 = await client.collectSnapshot();
+
+    assert.equal(snap1.withdrawalSweep.available, true);
+    assert.equal(snap1.withdrawalSweep.cursorValidatorIndex, 60004);
+    assert.ok(
+      Math.abs(snap1.withdrawalSweep.totalValidators - TOTAL_VALS) <= 500,
+      `expected totalValidators near ${TOTAL_VALS}, got ${snap1.withdrawalSweep.totalValidators}`,
+    );
+    assert.ok(
+      snap1.withdrawalSweep.sweepableRatio >= 0.35 && snap1.withdrawalSweep.sweepableRatio <= 0.65,
+      `expected sweepableRatio near 0.5, got ${snap1.withdrawalSweep.sweepableRatio}`,
+    );
+
+    const v25 = snap1.validators.find((v) => v.index === "25000");
+    const v75 = snap1.validators.find((v) => v.index === "75000");
+    const v90 = snap1.validators.find((v) => v.index === "90000");
+
+    // #75000 is 15k indices ahead of cursor 60004; #25000 wraps around (~65k indices ahead)
+    assert.equal(v75.nextSweep.eligible, true);
+    assert.equal(v75.nextSweep.kind, "partial");
+    assert.equal(v25.nextSweep.eligible, true);
+    assert.ok(v75.nextSweep.etaSeconds < v25.nextSweep.etaSeconds);
+    assert.equal(snap1.withdrawalSweep.nextWatchedSweep.validatorIndex, "75000");
+
+    // #90000 is 0x02 compounding below 2048 ETH -> not eligible for automatic partial sweep
+    assert.equal(v90.nextSweep.eligible, false);
+    assert.equal(v90.nextSweep.reason, "compounding");
+
+    // Second poll reuses cached registry profile without issuing extra probe requests
+    const probesAfterFirst = probeRequests;
+    assert.ok(probesAfterFirst > 0);
+    headSlot += 1;
+    const snap2 = await client.collectSnapshot();
+    assert.equal(probeRequests, probesAfterFirst);
+    assert.equal(snap2.withdrawalSweep.available, true);
+
+    // Sample snapshot also exposes withdrawalSweep estimates and 0x02 compounding status
+    const app = createApp({ dataDir: dir, pollIntervalMs: 0 });
+    const sample = await invokeApp(app, { url: "/api/snapshot?sample=1" });
+    const sampleJson = sample.json();
+    assert.equal(sampleJson.beacon.withdrawalSweep.available, true);
+    const sample01 = sampleJson.beacon.validators.find((v) => v.index === "482910");
+    const sample02 = sampleJson.beacon.validators.find((v) => v.index === "1108455");
+    assert.equal(sample01.nextSweep.eligible, true);
+    assert.ok(sample01.nextSweep.etaSeconds > 0);
+    assert.equal(sample02.nextSweep.eligible, false);
+    assert.equal(sample02.nextSweep.reason, "compounding");
+  });
+});
+
+test("Beacon client falls back to single-ID binary search when node rejects out-of-range batch IDs (Prysm)", async () => {
+  await withTempDir(async (dir) => {
+    const store = createStore({
+      dataDir: dir,
+      env: {
+        BEACON_API_URL: "http://100.64.0.10:3500",
+        VALIDATOR_INDICES: "840144, 1446981",
+      },
+    });
+
+    const TOTAL_VALS = 1_900_000;
+    const headSlot = 15_822_960;
+
+    const makeVal = (idx) => {
+      const active = idx % 2 === 0 || idx === 1446981;
+      return {
+        index: String(idx),
+        balance: active ? "32030000000" : "0",
+        status: active ? "active_ongoing" : "withdrawal_done",
+        validator: {
+          pubkey: "0x" + "33".repeat(48),
+          withdrawal_credentials:
+            "0x01000000000000000000000071c7656ec7ab88b098defb751b7401b5f6d8976f",
+          effective_balance: active ? "32000000000" : "0",
+          slashed: false,
+          activation_epoch: "100000",
+          withdrawable_epoch: active ? "18446744073709551615" : "200000",
+        },
+      };
+    };
+
+    const mockFetch = async (url, opts = {}) => {
+      const parsed = new URL(url);
+      const p = parsed.pathname;
+      if (p === "/eth/v1/node/syncing") {
+        return { data: { head_slot: String(headSlot), sync_distance: "0", is_syncing: false, el_offline: false } };
+      }
+      if (p === "/eth/v1/node/version") return { data: { version: "Prysm/v7.3.3" } };
+      if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
+        return { data: { current_justified: { epoch: "494466" }, finalized: { epoch: "494465" } } };
+      }
+      if (p === "/eth/v1/beacon/genesis") return { data: { genesis_time: "1606824023" } };
+      if (p === "/eth/v1/config/spec") {
+        return { data: { SECONDS_PER_SLOT: "12", SLOTS_PER_EPOCH: "32", MAX_WITHDRAWALS_PER_PAYLOAD: "16" } };
+      }
+      if (p === "/eth/v1/beacon/states/head/validators") {
+        const ids = parsed.searchParams.getAll("id").map(Number);
+        // Simulate strict Prysm behavior: reject entire batch with HTTP 400 if any id >= TOTAL_VALS
+        if (ids.some((id) => id >= TOTAL_VALS)) {
+          const err = new Error("Beacon API 400 on /eth/v1/beacon/states/head/validators");
+          err.status = 400;
+          throw err;
+        }
+        return { data: ids.map(makeVal) };
+      }
+      if (p.startsWith("/eth/v1/beacon/states/head/validators/")) {
+        const id = Number(p.split("/").pop());
+        if (!Number.isInteger(id) || id < 0 || id >= TOTAL_VALS) {
+          const err = new Error("Not found");
+          err.status = 404;
+          throw err;
+        }
+        return { data: makeVal(id) };
+      }
+      if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
+      if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
+      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
+        return { data: { total_rewards: [] } };
+      }
+      if (p === "/eth/v2/beacon/blocks/head") {
+        return {
+          data: {
+            message: {
+              slot: String(headSlot),
+              body: {
+                execution_payload: {
+                  withdrawals: [
+                    { validator_index: "1400000", amount: "15000000", address: "0x" + "aa".repeat(20) },
+                    { validator_index: "1400012", amount: "15000000", address: "0x" + "aa".repeat(20) },
+                  ],
+                },
+              },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected mock URL ${p}`);
+    };
+
+    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const snap = await client.collectSnapshot();
+
+    assert.equal(snap.connected, true);
+    assert.equal(snap.withdrawalSweep.available, true);
+    assert.equal(snap.withdrawalSweep.cursorValidatorIndex, 1400012);
+    assert.ok(
+      Math.abs(snap.withdrawalSweep.totalValidators - TOTAL_VALS) <= 600,
+      `expected totalValidators near ${TOTAL_VALS}, got ${snap.withdrawalSweep.totalValidators}`,
+    );
+    const v840 = snap.validators.find((v) => v.index === "840144");
+    const v1446 = snap.validators.find((v) => v.index === "1446981");
+    assert.equal(v840.nextSweep.eligible, true);
+    assert.equal(v1446.nextSweep.eligible, true);
+    assert.ok(v1446.nextSweep.etaSeconds < v840.nextSweep.etaSeconds);
   });
 });

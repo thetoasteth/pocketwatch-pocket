@@ -105,6 +105,223 @@ function fmtDuration(sec) {
   return `${m}m`;
 }
 
+function fmtCompactCount(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return "—";
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e4) return `${(n / 1e3).toFixed(0)}k`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return fmtNum(n);
+}
+
+function getRemainingSweepSeconds(nextSweep) {
+  if (!nextSweep || !Number.isFinite(Number(nextSweep.etaSeconds))) return null;
+  const elapsedSec = state.lastSnapshotReceivedAt
+    ? Math.max(0, Math.floor((Date.now() - state.lastSnapshotReceivedAt) / 1000))
+    : 0;
+  return Math.max(0, Math.round(Number(nextSweep.etaSeconds) - elapsedSec));
+}
+
+function fmtSweepEta(nextSweep) {
+  const rem = getRemainingSweepSeconds(nextSweep);
+  if (rem === null) return "—";
+  if (rem <= 60) return "< 1m";
+  return `~${fmtDuration(rem)}`;
+}
+
+function renderNextSweepCell(nextSweep) {
+  if (!nextSweep) return `<span class="card-sub">—</span>`;
+  const sym = getCurrencySymbol();
+  if (!nextSweep.eligible) {
+    if (nextSweep.reason === "compounding") {
+      return `<span class="card-sub" title="0x02 compounding validator — rewards auto-compound up to 2,048 ${esc(sym)} with no automatic partial sweeps">Compounding</span>`;
+    }
+    if (nextSweep.reason === "bls_credentials") {
+      return `<span class="card-sub" title="Legacy 0x00 BLS credentials are skipped by automatic withdrawal sweeps">0x00 (none)</span>`;
+    }
+    if (nextSweep.reason === "below_max_effective_balance") {
+      return `<span class="card-sub" title="Effective balance must recover to 32 ${esc(sym)} before automatic partial sweeps resume">Below 32 eff.</span>`;
+    }
+    if (nextSweep.reason === "withdrawn") {
+      return `<span class="card-sub">Withdrawn</span>`;
+    }
+    if (nextSweep.reason === "pending") {
+      return `<span class="card-sub">Pending</span>`;
+    }
+    return `<span class="card-sub">—</span>`;
+  }
+  const rem = getRemainingSweepSeconds(nextSweep);
+  if (rem === null) {
+    return `<span class="card-sub" title="Waiting for sweep cursor &amp; registry sample">Estimating…</span>`;
+  }
+  const imminent = rem <= 3600;
+  const label = fmtSweepEta(nextSweep);
+  const kindPrefix = nextSweep.kind === "full" ? "Full · " : "";
+  const tipParts = [
+    `${nextSweep.kind === "full" ? "Full" : "Partial"} sweep est. ${fmtShortTime(nextSweep.etaTimestamp)}`,
+    nextSweep.estimatedSlot ? `Slot #${fmtNum(nextSweep.estimatedSlot)}` : null,
+    Number.isFinite(nextSweep.validatorsAhead)
+      ? `~${fmtNum(nextSweep.validatorsAhead)} sweepable ahead`
+      : null,
+    nextSweep.sweepableExcessEth > 0
+      ? `~${fmtEth(nextSweep.sweepableExcessEth, 4)} currently accrued`
+      : null,
+  ].filter(Boolean);
+  return `<span class="mono ${imminent ? "text-ok" : ""}" title="${esc(tipParts.join(" · "))}">${esc(kindPrefix)}${esc(label)}</span>`;
+}
+
+function renderNextSweepKpi(active) {
+  const ns = active?.nextSweep;
+  const sym = getCurrencySymbol();
+  let valueHtml = "—";
+  let valueClass = "";
+  let subHtml = "Waiting for Beacon API";
+
+  if (ns) {
+    if (!ns.eligible) {
+      if (ns.reason === "compounding") {
+        valueHtml = "Compounding";
+        subHtml = `0x02 · sweeps above 2,048 ${esc(sym)}`;
+      } else if (ns.reason === "bls_credentials") {
+        valueHtml = "Ineligible";
+        subHtml = "Upgrade 0x00 credentials";
+      } else if (ns.reason === "below_max_effective_balance") {
+        valueHtml = "Paused";
+        subHtml = `Effective balance &lt; 32 ${esc(sym)}`;
+      } else if (ns.reason === "withdrawn") {
+        valueHtml = "Withdrawn";
+        subHtml = "Balance fully swept";
+      } else if (ns.reason === "pending") {
+        valueHtml = "Pending";
+        subHtml = "Awaiting activation";
+      } else {
+        subHtml = "Not eligible";
+      }
+    } else {
+      const rem = getRemainingSweepSeconds(ns);
+      if (rem === null) {
+        valueHtml = "Estimating…";
+        subHtml = "Sampling sweep queue";
+      } else {
+        valueHtml = esc(fmtSweepEta(ns));
+        if (rem <= 3600) valueClass = "text-ok";
+        const parts = [
+          ns.kind === "full" ? "Full" : null,
+          `Est. ${fmtShortTime(ns.etaTimestamp)}`,
+          ns.sweepableExcessEth > 0 ? fmtEth(ns.sweepableExcessEth, 4) : null,
+        ].filter(Boolean);
+        subHtml = esc(parts.join(" · "));
+      }
+    }
+  }
+
+  return `
+    <div class="val-kpi">
+      <div class="kpi-label">Next Sweep</div>
+      <div class="kpi-value val-kpi-value ${valueClass}">${valueHtml}</div>
+      <div class="card-sub mono">${subHtml}</div>
+    </div>
+  `;
+}
+
+function renderSweepForecastBar({ sweepContext = null, validator = null, validators = [] } = {}) {
+  const sym = getCurrencySymbol();
+
+  if (validator) {
+    const ns = validator.nextSweep;
+    if (!ns) return "";
+    if (!ns.eligible) {
+      let note = "";
+      if (ns.reason === "compounding") {
+        note = `0x02 compounding validator — rewards compound automatically up to 2,048 ${sym} without automatic partial sweeps.`;
+      } else if (ns.reason === "bls_credentials") {
+        note = "Legacy 0x00 BLS withdrawal credentials are skipped by the automatic withdrawal sweep until updated to 0x01 or 0x02.";
+      } else if (ns.reason === "below_max_effective_balance") {
+        note = `Effective balance is below 32 ${sym} — automatic partial sweeps resume once effective balance recovers to 32 ${sym}.`;
+      } else if (ns.reason === "withdrawn") {
+        note = "Validator balance has been fully withdrawn.";
+      }
+      return note ? `<div class="sweep-forecast"><div class="card-sub">${esc(note)}</div></div>` : "";
+    }
+
+    const rem = getRemainingSweepSeconds(ns);
+    if (rem === null) {
+      return `<div class="sweep-forecast"><div class="card-sub">Estimating next automatic sweep position from the Beacon chain…</div></div>`;
+    }
+
+    const pct = Number.isFinite(ns.progressPct) ? Math.max(0, Math.min(100, ns.progressPct)) : 0;
+    const metaParts = [
+      `Queue ${pct.toFixed(0)}%`,
+      Number.isFinite(ns.validatorsAhead) ? `~${fmtCompactCount(ns.validatorsAhead)} sweepable ahead` : null,
+      Number.isInteger(sweepContext?.cursorValidatorIndex)
+        ? `Cursor #${fmtNum(sweepContext.cursorValidatorIndex)}`
+        : null,
+      Number.isFinite(ns.cycleDurationSeconds)
+        ? `~${fmtDuration(ns.cycleDurationSeconds)} cycle`
+        : null,
+    ].filter(Boolean);
+
+    return `
+      <div class="sweep-forecast">
+        <div class="sweep-forecast-head">
+          <div>
+            <strong>Next ${ns.kind === "full" ? "Full" : "Partial"} Sweep:</strong>
+            <span class="mono ${rem <= 3600 ? "text-ok" : ""}" style="margin-left:4px">${esc(fmtSweepEta(ns))}</span>
+            ${ns.sweepableExcessEth > 0 ? `<span class="card-sub mono" style="margin-left:6px">(~${esc(fmtEth(ns.sweepableExcessEth, 4))} accrued)</span>` : ""}
+          </div>
+          <div class="card-sub mono">Est. ${esc(fmtShortTime(ns.etaTimestamp))} · slot #${fmtNum(ns.estimatedSlot)}</div>
+        </div>
+        <div class="bar-track sweep-track">
+          <div class="bar-fill sweep-fill" style="width:${pct.toFixed(1)}%"></div>
+        </div>
+        <div class="card-sub mono sweep-meta">${esc(metaParts.join(" · "))}</div>
+      </div>
+    `;
+  }
+
+  if (!sweepContext?.available) return "";
+
+  const eligibleNext = (validators || [])
+    .filter((v) => v.nextSweep?.eligible && Number.isFinite(Number(v.nextSweep.etaSeconds)))
+    .sort((a, b) => Number(a.nextSweep.etaSeconds) - Number(b.nextSweep.etaSeconds))[0];
+
+  const nextSummary = eligibleNext
+    ? {
+        validatorIndex: eligibleNext.index,
+        kind: eligibleNext.nextSweep.kind,
+        etaSeconds: eligibleNext.nextSweep.etaSeconds,
+        etaTimestamp: eligibleNext.nextSweep.etaTimestamp,
+        sweepableExcessEth: eligibleNext.nextSweep.sweepableExcessEth,
+      }
+    : sweepContext.nextWatchedSweep || null;
+
+  const cursorParts = [
+    `Cursor #${fmtNum(sweepContext.cursorValidatorIndex)} / ~${fmtCompactCount(sweepContext.totalValidators)}`,
+    Number.isFinite(sweepContext.estimatedSweepableValidators)
+      ? `~${fmtCompactCount(sweepContext.estimatedSweepableValidators)} sweepable`
+      : null,
+    Number.isFinite(sweepContext.cycleDurationSeconds)
+      ? `~${fmtDuration(sweepContext.cycleDurationSeconds)} cycle`
+      : null,
+  ].filter(Boolean);
+
+  return `
+    <div class="sweep-forecast sweep-forecast-fleet">
+      <div class="sweep-forecast-left">
+        ${
+          nextSummary
+            ? `<span class="pill gold">Next Est. Sweep</span>
+               <button type="button" class="sweep-val-link mono" data-select-val="${esc(nextSummary.validatorIndex)}">#${esc(nextSummary.validatorIndex)}</button>
+               <span class="mono">${esc(fmtSweepEta(nextSummary))}</span>
+               <span class="card-sub mono">(${esc(fmtShortTime(nextSummary.etaTimestamp))}${nextSummary.sweepableExcessEth > 0 ? ` · ~${esc(fmtEth(nextSummary.sweepableExcessEth, 4))}` : ""})</span>`
+            : `<span class="card-sub">No watched validators currently queued for automatic sweeps.</span>`
+        }
+      </div>
+      <div class="card-sub mono">${esc(cursorParts.join(" · "))}</div>
+    </div>
+  `;
+}
+
 function fmtShortTime(iso) {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -449,17 +666,21 @@ const VIEW_TITLES = {
 function renderWithdrawalsCard(
   withdrawals = [],
   {
-    title = "Observed Withdrawal Sweeps",
+    title = "Withdrawal Sweeps",
     limit = 10,
     clickableValidators = false,
     emptyMessage = "No withdrawal sweeps recorded yet.",
     actionHtml = "",
+    sweepContext = null,
+    validator = null,
+    validators = [],
   } = {},
 ) {
   const totalGwei = withdrawals.reduce((acc, w) => acc + (Number(w.amountGwei) || 0), 0);
   const summaryPill = withdrawals.length
-    ? `<span class="pill green mono">${fmtEth(totalGwei / 1e9, 5)} · ${withdrawals.length} sweep${withdrawals.length === 1 ? "" : "s"}</span>`
+    ? `<span class="pill green mono">${fmtEth(totalGwei / 1e9, 5)} · ${withdrawals.length} observed</span>`
     : "";
+  const forecastHtml = renderSweepForecastBar({ sweepContext, validator, validators });
 
   return `
     <section class="card">
@@ -470,6 +691,7 @@ function renderWithdrawalsCard(
           ${actionHtml}
         </div>
       </div>
+      ${forecastHtml}
       ${
         withdrawals.length
           ? `<div class="table-wrap">
@@ -662,6 +884,7 @@ function renderCockpit(snap) {
                     <th>Status</th>
                     <th>Balance / Eff.</th>
                     <th>Type</th>
+                    <th>Next Sweep</th>
                     <th>Efficiency</th>
                     <th>Recent 32 Epochs</th>
                     <th>24h Delta</th>
@@ -680,6 +903,7 @@ function renderCockpit(snap) {
                       <td>${statusPill(v.status)}</td>
                       <td class="mono">${fmtEth(v.balanceEth, 4)} <span class="card-sub">/ ${fmtNum(v.effectiveBalanceEth)}</span></td>
                       <td><span class="pill ${v.withdrawalType?.code === "0x02" ? "gold" : ""}">${esc(v.withdrawalType?.code || "—")}</span></td>
+                      <td>${renderNextSweepCell(v.nextSweep)}</td>
                       <td class="mono">${v.effectivenessPct !== null ? `${v.effectivenessPct.toFixed(1)}%` : "—"}</td>
                       <td>${renderAttestationRibbon(v.attestations)}</td>
                       <td class="mono">${fmtSignedEth(v.delta24hEth)}</td>
@@ -763,6 +987,8 @@ function renderCockpit(snap) {
       clickableValidators: true,
       emptyMessage: "No withdrawal sweeps observed yet for watched validators.",
       actionHtml: `<button class="btn btn-sm" data-nav="validators">Inspect Validators</button>`,
+      sweepContext: beacon.withdrawalSweep || null,
+      validators: filterValidatorsByGroup(validators, state.selectedGroup),
     })}
   `;
 }
@@ -801,6 +1027,38 @@ function renderValidatorDetailRegion(snap) {
     null;
 
   if (!active) {
+    const watchlist = snap.settings?.validators || [];
+    if (watchlist.length > 0 && !snap.beacon?.configured) {
+      return `
+        <div class="banner gold">
+          <div>
+            <strong>${watchlist.length} validator${watchlist.length === 1 ? "" : "s"} in your watchlist, but Beacon API URL is not configured.</strong>
+            <div class="card-sub" style="margin-top:4px">
+              Set <code>BEACON_API_URL</code> in Pockets Runtime Variables or in <strong>Setup</strong> (e.g. <code>http://&lt;node-ip&gt;:3500</code> for Prysm, or <code>:5052</code> for Lighthouse, Teku, Nimbus, and Lodestar) to load balances, attestations, and withdrawal sweep estimates.
+            </div>
+          </div>
+          <div class="form-row">
+            <button class="btn btn-gold btn-sm" data-nav="setup">Open Setup</button>
+          </div>
+        </div>`;
+    }
+    if (watchlist.length > 0 && snap.beacon?.configured && !snap.beacon?.connected) {
+      return `
+        <div class="banner warn">
+          <div>
+            <strong>Waiting for Beacon API${snap.beacon?.error ? `: ${esc(snap.beacon.error)}` : "…"}</strong>
+            <div class="card-sub" style="margin-top:4px">
+              ${watchlist.length} validator${watchlist.length === 1 ? "" : "s"} queued in watchlist. Verify your Beacon Node REST API URL in <strong>Setup</strong>.
+            </div>
+          </div>
+          <div class="form-row">
+            <button class="btn btn-sm" data-nav="setup">Open Setup</button>
+          </div>
+        </div>`;
+    }
+    if (watchlist.length > 0 && snap.beacon?.connected) {
+      return `<div class="card"><div class="card-sub">Connected to Beacon API, but none of the ${watchlist.length} watched validator ID${watchlist.length === 1 ? "" : "s"} were returned by the node. Verify the validator indices and network.</div></div>`;
+    }
     return `<div class="card"><div class="card-sub">Add a validator above and configure your read-only Beacon API URL in <strong>Setup</strong> (or enable <strong>Sample Preview</strong>) to inspect per-validator metrics.</div></div>`;
   }
 
@@ -865,6 +1123,7 @@ function renderValidatorDetailRegion(snap) {
               <div class="kpi-value val-kpi-value">${fmtSignedEth(active.delta24hEth)}</div>
               <div class="card-sub mono">7d: ${fmtSignedEth(active.delta7dEth)} ${active.estimatedAprPct ? `· ~${active.estimatedAprPct}% APR` : ""}</div>
             </div>
+            ${renderNextSweepKpi(active)}
           </div>
 
           <div class="val-spark-section">
@@ -942,6 +1201,8 @@ function renderValidatorDetailRegion(snap) {
         ${renderWithdrawalsCard(validatorWithdrawals, {
           limit: 10,
           emptyMessage: `No withdrawal sweeps recorded yet for validator #${active.index}.`,
+          sweepContext: snap.beacon?.withdrawalSweep || null,
+          validator: active,
         })}
       </div>
     </div>`;
