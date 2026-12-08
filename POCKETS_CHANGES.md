@@ -43,3 +43,4 @@ lines added since the last Update as that version's summary.
 - Redesign validator grouping with a collapsible sidebar, Select mode, drag-and-drop, and combined group and All Validators stats
 - Replace balance trajectory with a 7-day Daily Rewards chart (attestations, sync committee, proposals, and tips & MEV), highlighted Block Proposals card, and optional read-only Execution Client RPC
 - Fix Active Alerts timestamp wrapping, slashed validator status pill precedence, and layout stability across validator selections
+- Release PocketWatch v1.0.4
