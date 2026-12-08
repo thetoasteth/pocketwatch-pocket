@@ -5,6 +5,19 @@ const state = {
   sampleMode: false,
   selectedValidator: null,
   selectedGroup: "all",
+  ledgerFilter: "all",
+  ledgerCache: {
+    key: null,
+    loading: false,
+    records: [],
+    total: 0,
+    totalAll: 0,
+    issuesCount: 0,
+    missedCount: 0,
+    hasMore: false,
+    retentionEpochs: 1600,
+    error: null,
+  },
   snapshot: null,
   lastSnapshotReceivedAt: null,
   connectionError: null,
@@ -163,9 +176,11 @@ function renderNextSweepCell(nextSweep) {
     Number.isFinite(nextSweep.validatorsAhead)
       ? `~${fmtNum(nextSweep.validatorsAhead)} sweepable ahead`
       : null,
-    nextSweep.sweepableExcessEth > 0
-      ? `~${fmtEth(nextSweep.sweepableExcessEth, 4)} currently accrued`
-      : null,
+    Number.isFinite(nextSweep.estimatedPayoutEth) && nextSweep.estimatedPayoutEth > 0
+      ? `Est. payout ~${fmtEth(nextSweep.estimatedPayoutEth, 4)} (${fmtEth(nextSweep.sweepableExcessEth, 4)} accrued)`
+      : nextSweep.sweepableExcessEth > 0
+        ? `${fmtEth(nextSweep.sweepableExcessEth, 4)} accrued so far`
+        : null,
   ].filter(Boolean);
   return `<span class="mono ${imminent ? "text-ok" : ""}" title="${esc(tipParts.join(" · "))}">${esc(kindPrefix)}${esc(label)}</span>`;
 }
@@ -176,6 +191,7 @@ function renderNextSweepKpi(active) {
   let valueHtml = "—";
   let valueClass = "";
   let subHtml = "Waiting for Beacon API";
+  let subTitle = "";
 
   if (ns) {
     if (!ns.eligible) {
@@ -205,12 +221,22 @@ function renderNextSweepKpi(active) {
       } else {
         valueHtml = esc(fmtSweepEta(ns));
         if (rem <= 3600) valueClass = "text-ok";
+        const hasProjected =
+          Number.isFinite(ns.estimatedPayoutEth) && ns.estimatedPayoutEth > 0;
+        const amountPart = hasProjected
+          ? `~${fmtEth(ns.estimatedPayoutEth, 4)}`
+          : ns.sweepableExcessEth > 0
+            ? `${fmtEth(ns.sweepableExcessEth, 4)} accrued`
+            : null;
         const parts = [
           ns.kind === "full" ? "Full" : null,
           `Est. ${fmtShortTime(ns.etaTimestamp)}`,
-          ns.sweepableExcessEth > 0 ? fmtEth(ns.sweepableExcessEth, 4) : null,
+          amountPart,
         ].filter(Boolean);
         subHtml = esc(parts.join(" · "));
+        if (hasProjected && ns.kind === "partial") {
+          subTitle = `Projected sweep payout: ~${fmtEth(ns.estimatedPayoutEth, 4)} (${fmtEth(ns.sweepableExcessEth, 4)} accrued so far)`;
+        }
       }
     }
   }
@@ -219,7 +245,7 @@ function renderNextSweepKpi(active) {
     <div class="val-kpi">
       <div class="kpi-label">Next Sweep</div>
       <div class="kpi-value val-kpi-value ${valueClass}">${valueHtml}</div>
-      <div class="card-sub mono">${subHtml}</div>
+      <div class="card-sub mono"${subTitle ? ` title="${esc(subTitle)}"` : ""}>${subHtml}</div>
     </div>
   `;
 }
@@ -261,13 +287,21 @@ function renderSweepForecastBar({ sweepContext = null, validator = null, validat
         : null,
     ].filter(Boolean);
 
+    const hasProjected =
+      Number.isFinite(ns.estimatedPayoutEth) && ns.estimatedPayoutEth > 0;
+    const payoutNote = hasProjected
+      ? `<span class="card-sub mono" style="margin-left:6px" title="${esc(`${fmtEth(ns.sweepableExcessEth, 4)} currently accrued`)}">(~${esc(fmtEth(ns.estimatedPayoutEth, 4))} est.)</span>`
+      : ns.sweepableExcessEth > 0
+        ? `<span class="card-sub mono" style="margin-left:6px">(${esc(fmtEth(ns.sweepableExcessEth, 4))} accrued)</span>`
+        : "";
+
     return `
       <div class="sweep-forecast">
         <div class="sweep-forecast-head">
           <div>
             <strong>Next ${ns.kind === "full" ? "Full" : "Partial"} Sweep:</strong>
             <span class="mono ${rem <= 3600 ? "text-ok" : ""}" style="margin-left:4px">${esc(fmtSweepEta(ns))}</span>
-            ${ns.sweepableExcessEth > 0 ? `<span class="card-sub mono" style="margin-left:6px">(~${esc(fmtEth(ns.sweepableExcessEth, 4))} accrued)</span>` : ""}
+            ${payoutNote}
           </div>
           <div class="card-sub mono">Est. ${esc(fmtShortTime(ns.etaTimestamp))} · slot #${fmtNum(ns.estimatedSlot)}</div>
         </div>
@@ -292,6 +326,7 @@ function renderSweepForecastBar({ sweepContext = null, validator = null, validat
         etaSeconds: eligibleNext.nextSweep.etaSeconds,
         etaTimestamp: eligibleNext.nextSweep.etaTimestamp,
         sweepableExcessEth: eligibleNext.nextSweep.sweepableExcessEth,
+        estimatedPayoutEth: eligibleNext.nextSweep.estimatedPayoutEth,
       }
     : sweepContext.nextWatchedSweep || null;
 
@@ -305,6 +340,13 @@ function renderSweepForecastBar({ sweepContext = null, validator = null, validat
       : null,
   ].filter(Boolean);
 
+  const fleetAmountNote =
+    nextSummary && Number.isFinite(nextSummary.estimatedPayoutEth) && nextSummary.estimatedPayoutEth > 0
+      ? ` · ~${fmtEth(nextSummary.estimatedPayoutEth, 4)} est.`
+      : nextSummary && nextSummary.sweepableExcessEth > 0
+        ? ` · ${fmtEth(nextSummary.sweepableExcessEth, 4)} accrued`
+        : "";
+
   return `
     <div class="sweep-forecast sweep-forecast-fleet">
       <div class="sweep-forecast-left">
@@ -313,7 +355,7 @@ function renderSweepForecastBar({ sweepContext = null, validator = null, validat
             ? `<span class="pill gold">Next Est. Sweep</span>
                <button type="button" class="sweep-val-link mono" data-select-val="${esc(nextSummary.validatorIndex)}">#${esc(nextSummary.validatorIndex)}</button>
                <span class="mono">${esc(fmtSweepEta(nextSummary))}</span>
-               <span class="card-sub mono">(${esc(fmtShortTime(nextSummary.etaTimestamp))}${nextSummary.sweepableExcessEth > 0 ? ` · ~${esc(fmtEth(nextSummary.sweepableExcessEth, 4))}` : ""})</span>`
+               <span class="card-sub mono">(${esc(fmtShortTime(nextSummary.etaTimestamp))}${esc(fleetAmountNote)})</span>`
             : `<span class="card-sub">No watched validators currently queued for automatic sweeps.</span>`
         }
       </div>
@@ -431,9 +473,9 @@ function renderAttestationRibbon(attestations = []) {
 
 function statusPill(status) {
   const s = String(status || "unknown").toLowerCase();
+  if (s.includes("slash")) return `<span class="pill red">Slashed</span>`;
   if (s.includes("active")) return `<span class="pill green">Active</span>`;
   if (s.includes("pending")) return `<span class="pill sky">Pending</span>`;
-  if (s.includes("slash")) return `<span class="pill red">Slashed</span>`;
   if (s.includes("exit") || s.includes("withdraw")) return `<span class="pill amber">Exited</span>`;
   return `<span class="pill">${esc(status)}</span>`;
 }
@@ -595,7 +637,10 @@ function filterValidatorsByGroup(validators = [], selectedGroup = "all") {
 
 function renderGroupFilterBar(validators = [], { showSummary = false } = {}) {
   const { counts, ungrouped } = getValidatorGroupCounts(validators);
-  if (counts.size === 0) return "";
+  if (counts.size === 0) {
+    state.selectedGroup = "all";
+    return "";
+  }
 
   const groups = [...counts.keys()].sort((a, b) => a.localeCompare(b));
   const validSelections = new Set(["all", ...groups, ...(ungrouped > 0 ? ["__ungrouped__"] : [])]);
@@ -634,6 +679,1211 @@ function renderGroupFilterBar(validators = [], { showSummary = false } = {}) {
       ${summaryHtml}
     </div>`;
 }
+
+// ---------------------------------------------------------------------------
+// Validators tab: grouped sidebar, select mode, group picker, group detail
+// ---------------------------------------------------------------------------
+
+const UNGROUPED_KEY = "__ungrouped__";
+const ALL_VALIDATORS_KEY = "__all__";
+const COLLAPSED_GROUPS_STORAGE_KEY = "pocketwatch:collapsedGroups";
+
+function loadCollapsedGroups() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSED_GROUPS_STORAGE_KEY) || "[]");
+    return new Set(Array.isArray(raw) ? raw.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedGroups() {
+  try {
+    localStorage.setItem(COLLAPSED_GROUPS_STORAGE_KEY, JSON.stringify([...valUi.collapsed]));
+  } catch {
+    // Storage may be unavailable (private mode); collapsing still works for this session.
+  }
+}
+
+const valUi = {
+  groupKey: null, // Group shown in the detail pane (null = a single validator is shown)
+  selectMode: false,
+  creating: false, // "New group" flow: select mode with a name field
+  newName: "",
+  checked: new Set(),
+  lastChecked: null,
+  pickerOpen: false,
+  pickerQuery: "",
+  menuGroup: null,
+  renaming: null,
+  search: "",
+  collapsed: loadCollapsedGroups(),
+};
+
+function resetValidatorGroupingUi() {
+  valUi.groupKey = null;
+  valUi.selectMode = false;
+  valUi.creating = false;
+  valUi.newName = "";
+  valUi.checked.clear();
+  valUi.lastChecked = null;
+  valUi.pickerOpen = false;
+  valUi.pickerQuery = "";
+  valUi.menuGroup = null;
+  valUi.renaming = null;
+  valUi.search = "";
+}
+
+function groupKeyOf(v) {
+  return v?.group ? v.group : UNGROUPED_KEY;
+}
+
+function getActiveValidator(allValidators = []) {
+  return (
+    allValidators.find((v) => String(v.index) === String(state.selectedValidator)) ||
+    allValidators[0] ||
+    null
+  );
+}
+
+function getSelectedGroupMembers(allValidators = []) {
+  if (valUi.groupKey === null) return null;
+  if (valUi.groupKey === ALL_VALIDATORS_KEY) return allValidators.length ? allValidators : null;
+  const members = allValidators.filter((v) => groupKeyOf(v) === valUi.groupKey);
+  return members.length ? members : null;
+}
+
+function pruneValidatorGroupingUi(allValidators = []) {
+  const ids = new Set(allValidators.map((v) => String(v.index)));
+  for (const id of [...valUi.checked]) {
+    if (!ids.has(id)) valUi.checked.delete(id);
+  }
+  if (
+    valUi.groupKey !== null &&
+    valUi.groupKey !== ALL_VALIDATORS_KEY &&
+    !allValidators.some((v) => groupKeyOf(v) === valUi.groupKey)
+  ) {
+    valUi.groupKey = null;
+  }
+  if (valUi.groupKey === ALL_VALIDATORS_KEY && allValidators.length < 2) {
+    valUi.groupKey = null;
+  }
+  if (valUi.renaming && !allValidators.some((v) => v.group === valUi.renaming)) valUi.renaming = null;
+  if (valUi.menuGroup && !allValidators.some((v) => v.group === valUi.menuGroup)) valUi.menuGroup = null;
+}
+
+function buildValidatorSections(validators = []) {
+  const byKey = new Map();
+  for (const v of validators) {
+    const key = groupKeyOf(v);
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(v);
+  }
+  const named = [...byKey.keys()].filter((k) => k !== UNGROUPED_KEY).sort((a, b) => a.localeCompare(b));
+  const keys = byKey.has(UNGROUPED_KEY) ? [...named, UNGROUPED_KEY] : named;
+  return keys.map((key) => ({ key, name: key === UNGROUPED_KEY ? "" : key, validators: byKey.get(key) }));
+}
+
+function matchesValidatorSearch(v, query) {
+  const q = String(query || "").trim().toLowerCase().replace(/^#/, "");
+  if (!q) return true;
+  return (
+    String(v.index).includes(q) ||
+    String(v.pubkey || "").toLowerCase().includes(q) ||
+    String(v.group || "").toLowerCase().includes(q)
+  );
+}
+
+function fmtEffPct(v) {
+  return Number.isFinite(v?.effectivenessPct) ? `${v.effectivenessPct.toFixed(1)}%` : "—";
+}
+
+function validatorStatusMeta(status) {
+  const s = String(status || "unknown").toLowerCase();
+  if (s.includes("slash")) return { tone: "red", label: "Slashed", isActive: false };
+  if (s.includes("active")) return { tone: "green", label: "Active", isActive: true };
+  if (s.includes("pending")) return { tone: "sky", label: "Pending", isActive: false };
+  if (s.includes("exit") || s.includes("withdraw")) return { tone: "amber", label: "Exited", isActive: false };
+  return { tone: "muted", label: String(status || "Unknown"), isActive: false };
+}
+
+function renderValidatorRow(v, activeIndex) {
+  const id = String(v.index);
+  const checked = valUi.checked.has(id);
+  const selected = !valUi.selectMode && valUi.groupKey === null && id === String(activeIndex);
+  const balance = Number.isFinite(v.balanceEth) ? v.balanceEth.toFixed(4) : "—";
+  const meta = validatorStatusMeta(v.status);
+  return `
+    <div class="vg-row ${selected ? "selected" : ""} ${checked ? "checked" : ""}" role="button" tabindex="0"
+      data-vg-row="${esc(id)}" ${valUi.selectMode ? "" : `draggable="true"`}
+      aria-pressed="${valUi.selectMode ? String(checked) : String(selected)}"
+      title="${esc(`#${id} · ${meta.label} · ${fmtEth(v.balanceEth, 4)} · ${fmtEffPct(v)} attestation efficiency`)}">
+      ${valUi.selectMode ? `<input type="checkbox" class="vg-check" data-vg-check="${esc(id)}" ${checked ? "checked" : ""} aria-label="Select validator #${esc(id)}" tabindex="-1" />` : ""}
+      <span class="vg-dot ${meta.tone}" title="${esc(meta.label)}" aria-label="${esc(meta.label)}"></span>
+      <strong class="mono vg-id">#${esc(id)}</strong>
+      ${meta.isActive ? "" : statusPill(v.status)}
+      <span class="mono vg-bal">${esc(balance)}</span>
+      <span class="mono vg-eff">${esc(fmtEffPct(v))}</span>
+    </div>`;
+}
+
+function renderValidatorSection(section, activeIndex, { showHeader = true } = {}) {
+  const { key, name, validators } = section;
+  const rows = validators.map((v) => renderValidatorRow(v, activeIndex)).join("");
+  if (!showHeader) {
+    return `<section class="vg-group vg-group-flat" data-vg-drop="${esc(key)}"><div class="vg-rows">${rows}</div></section>`;
+  }
+  const searching = Boolean(valUi.search.trim());
+  const collapsed = !searching && valUi.collapsed.has(key);
+  const selected = !valUi.selectMode && valUi.groupKey === key;
+  const nChecked = validators.filter((v) => valUi.checked.has(String(v.index))).length;
+  const allChecked = validators.length > 0 && nChecked === validators.length;
+  const total = validators.reduce((acc, v) => acc + (Number(v.balanceEth) || 0), 0);
+  const label = name || "Ungrouped";
+  const renaming = Boolean(name) && valUi.renaming === key;
+  const menuOpen = Boolean(name) && valUi.menuGroup === key;
+
+  return `
+    <section class="vg-group ${selected ? "selected" : ""} ${collapsed ? "collapsed" : ""}" data-vg-drop="${esc(key)}">
+      <div class="vg-head ${menuOpen ? "menu-open" : ""}" data-vg-head="${esc(key)}" role="button" tabindex="0" aria-pressed="${String(selected)}"
+        title="${esc(valUi.selectMode ? `Select all in ${label}` : `Show combined stats for ${label}`)}">
+        ${valUi.selectMode ? `<input type="checkbox" class="vg-check" data-vg-check-group="${esc(key)}" ${allChecked ? "checked" : ""} ${nChecked > 0 && !allChecked ? `data-indeterminate="1"` : ""} aria-label="Select all in ${esc(label)}" tabindex="-1" />` : ""}
+        ${
+          renaming
+            ? `<input type="text" class="vg-rename" id="vg-rename-input" data-vg-rename-input="${esc(key)}" maxlength="40" value="${esc(name)}" aria-label="Rename group ${esc(name)}" />`
+            : `<span class="vg-name ${name ? "" : "muted"}">${esc(label)}</span>`
+        }
+        <span class="pill group-pill">${validators.length}</span>
+        <span class="vg-total mono">${esc(fmtEth(total, 2))}</span>
+        <span class="vg-head-actions">
+          ${
+            name && !valUi.selectMode
+              ? `<button type="button" class="vg-menu-btn" data-vg-menu="${esc(key)}" aria-haspopup="menu" aria-expanded="${String(menuOpen)}" aria-label="Options for ${esc(name)}">⋯</button>`
+              : ""
+          }
+          <button type="button" class="vg-collapse ${collapsed ? "" : "open"}" data-vg-collapse="${esc(key)}" aria-expanded="${String(!collapsed)}" aria-label="${collapsed ? "Expand" : "Collapse"} ${esc(label)}" ${searching ? "disabled" : ""}>
+            <svg viewBox="0 0 14 14" width="14" height="14" fill="none" aria-hidden="true"><path d="M5 3.5 8.5 7 5 10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </span>
+        ${
+          menuOpen
+            ? `<div class="vg-menu" role="menu" data-vg-popover>
+                <button type="button" role="menuitem" data-vg-rename="${esc(key)}">Rename</button>
+                <button type="button" role="menuitem" class="danger" data-vg-delete="${esc(key)}">Delete group</button>
+              </div>`
+            : ""
+        }
+      </div>
+      ${collapsed ? "" : `<div class="vg-rows">${rows}</div>`}
+    </section>`;
+}
+
+function renderValidatorSections(allValidators, active) {
+  const query = valUi.search.trim();
+  const visible = allValidators.filter((v) => matchesValidatorSearch(v, query));
+  const hasNamedGroups = allValidators.some((v) => v.group);
+  const sections = buildValidatorSections(visible);
+  if (!sections.length) {
+    return `<div class="card-sub vg-empty">No validators match “${esc(query)}”.</div>`;
+  }
+  return sections
+    .map((s) => renderValidatorSection(s, active?.index, { showHeader: hasNamedGroups }))
+    .join("");
+}
+
+function getPickerGroups(allValidators) {
+  const counts = new Map();
+  for (const v of allValidators) {
+    if (v.group) counts.set(v.group, (counts.get(v.group) || 0) + 1);
+  }
+  return { names: [...counts.keys()].sort((a, b) => a.localeCompare(b)), counts };
+}
+
+function renderGroupPickerOptions(allValidators) {
+  const { names, counts } = getPickerGroups(allValidators);
+  const q = valUi.pickerQuery.replace(/\s+/g, " ").trim();
+  const ql = q.toLowerCase();
+  const opts = names.filter((g) => g.toLowerCase().includes(ql));
+  const exact = names.some((g) => g.toLowerCase() === ql);
+  const createHtml =
+    q && !exact
+      ? `<button type="button" class="vg-picker-opt create ${opts.length ? "" : "active"}" data-vg-assign="${esc(q)}">+ Create group “${esc(q)}”</button>`
+      : !q
+        ? `<div class="card-sub vg-picker-hint">${names.length ? "Or type a name to create a new group" : "Type a name to create your first group"}</div>`
+        : "";
+  return `
+    ${opts.length ? `<div class="vg-picker-label">Existing groups</div>` : ""}
+    ${opts
+      .map(
+        (g, i) =>
+          `<button type="button" class="vg-picker-opt ${i === 0 && q ? "active" : ""}" data-vg-assign="${esc(g)}"><span>${esc(g)}</span><span class="card-sub">${counts.get(g) || 0}</span></button>`,
+      )
+      .join("")}
+    ${createHtml}`;
+}
+
+function renderSelectBar(allValidators) {
+  const n = valUi.checked.size;
+  if (valUi.creating) {
+    const name = valUi.newName.replace(/\s+/g, " ").trim();
+    return `
+      <div class="vg-createbar">
+        <div class="vg-createbar-row">
+          <input type="text" id="vg-new-name" maxlength="40" placeholder="New group name" value="${esc(valUi.newName)}" autocomplete="off" aria-label="New group name" />
+          <button type="button" class="btn btn-gold btn-sm" id="btn-vg-create" ${name && n ? "" : "disabled"}>Create${n ? ` (${n})` : ""}</button>
+        </div>
+        <div class="card-sub">${n ? `${n} validator${n === 1 ? "" : "s"} ticked` : "Name the group, then tick the validators to put in it"}</div>
+      </div>`;
+  }
+  if (!n) {
+    return `<div class="vg-selectbar empty">Tick validators (or a whole group), then add them to an existing or new group</div>`;
+  }
+  return `
+    <div class="vg-selectbar-wrap">
+      <div class="vg-selectbar">
+        <span>${n} selected</span>
+        <button type="button" class="vg-bar-btn" id="btn-vg-picker" aria-haspopup="listbox" aria-expanded="${String(valUi.pickerOpen)}">Add to group ▾</button>
+        <button type="button" class="vg-bar-btn subtle" id="btn-vg-ungroup">Ungroup</button>
+      </div>
+      ${
+        valUi.pickerOpen
+          ? `<div class="vg-picker" data-vg-popover>
+              <input type="text" id="vg-picker-input" maxlength="40" placeholder="Search or create a group…" value="${esc(valUi.pickerQuery)}" autocomplete="off" aria-label="Search or create a group" />
+              <div id="vg-picker-opts">${renderGroupPickerOptions(allValidators)}</div>
+            </div>`
+          : ""
+      }
+    </div>`;
+}
+
+function renderValidatorPicker(snap, allValidators, active) {
+  const hasNamedGroups = allValidators.some((v) => v.group);
+  const showSearch = allValidators.length > 5;
+  const canSelectAll = allValidators.length > 1 && !valUi.selectMode;
+  const allSelected = canSelectAll && valUi.groupKey === ALL_VALIDATORS_KEY;
+  return `
+    <div class="card val-picker-card ${allSelected ? "selected" : ""}">
+      <div class="card-header vg-header ${canSelectAll ? "vg-header-clickable" : ""}" ${canSelectAll ? `data-vg-all role="button" tabindex="0" aria-pressed="${String(allSelected)}" title="Show combined stats for all tracked validators"` : ""}>
+        <h2 class="card-title">Tracked (${allValidators.length})</h2>
+        <div class="vg-header-actions">
+          ${valUi.selectMode ? "" : `<button type="button" class="btn btn-sm" id="btn-vg-new">+ New group</button>`}
+          <button type="button" class="btn btn-sm ${valUi.selectMode ? "btn-gold" : ""}" id="btn-vg-select" aria-pressed="${String(valUi.selectMode)}">${valUi.selectMode ? (valUi.creating ? "Cancel" : "Done") : "Select"}</button>
+        </div>
+      </div>
+      ${showSearch ? `<input type="text" id="vg-search" class="vg-search" placeholder="Search index or pubkey" value="${esc(valUi.search)}" autocomplete="off" aria-label="Search validators" />` : ""}
+      ${valUi.selectMode ? renderSelectBar(allValidators) : ""}
+      <div class="vg-scroll" id="vg-scroll">${renderValidatorSections(allValidators, active)}</div>
+      ${!hasNamedGroups && !valUi.selectMode ? `<div class="card-sub vg-hint">Use <strong>+ New group</strong> to organise validators, or drag rows between groups.</div>` : ""}
+    </div>`;
+}
+
+function applyValidatorGroupingDomState(region) {
+  region?.querySelectorAll("[data-indeterminate]").forEach((el) => {
+    el.indeterminate = true;
+  });
+  // Open the group menu upward if it would be clipped by the bottom of the list.
+  const menu = region?.querySelector(".vg-menu");
+  const scroller = $("#vg-scroll");
+  if (menu && scroller) {
+    const m = menu.getBoundingClientRect();
+    const s = scroller.getBoundingClientRect();
+    if (m.bottom > s.bottom && m.top - m.height - 40 > s.top) menu.classList.add("up");
+  }
+  const topbar = $(".topbar");
+  if (topbar) document.documentElement.style.setProperty("--topbar-h", `${topbar.offsetHeight}px`);
+}
+
+function renderGroupDetail(snap, members) {
+  const key = valUi.groupKey;
+  const isAll = key === ALL_VALIDATORS_KEY;
+  const label = isAll ? "All Validators" : key === UNGROUPED_KEY ? "Ungrouped" : key;
+  const namedGroupCount = isAll ? new Set(members.map((v) => v.group).filter(Boolean)).size : 0;
+  const subtitle = isAll
+    ? `${members.length} tracked validator${members.length === 1 ? "" : "s"}${namedGroupCount ? ` · ${namedGroupCount} group${namedGroupCount === 1 ? "" : "s"}` : ""}`
+    : `Group · ${members.length} validator${members.length === 1 ? "" : "s"}`;
+  const sym = getCurrencySymbol();
+  const ids = new Set(members.map((v) => String(v.index)));
+  const sum = (field) => members.reduce((acc, v) => acc + (Number(v[field]) || 0), 0);
+  const effs = members.map((v) => v.effectivenessPct).filter(Number.isFinite);
+  const avgEff = effs.length ? effs.reduce((a, b) => a + b, 0) / effs.length : null;
+  const minEff = effs.length ? Math.min(...effs) : null;
+  const d24 = members.some((v) => Number.isFinite(v.delta24hEth)) ? sum("delta24hEth") : null;
+  const d7 = members.some((v) => Number.isFinite(v.delta7dEth)) ? sum("delta7dEth") : null;
+  const activeCount = members.filter((v) => String(v.status || "").toLowerCase().includes("active")).length;
+  const sweeps = members
+    .map((v) => v.nextSweep)
+    .filter((ns) => ns?.eligible && getRemainingSweepSeconds(ns) !== null)
+    .sort((a, b) => getRemainingSweepSeconds(a) - getRemainingSweepSeconds(b));
+  const payout = sweeps.reduce((acc, ns) => acc + (Number(ns.estimatedPayoutEth) || 0), 0);
+  const groupWithdrawals = (snap.beacon?.withdrawals || []).filter((w) => ids.has(String(w.validatorIndex)));
+
+  return `
+    <div class="val-detail-stack">
+      <div class="card">
+        <div class="card-header val-detail-head">
+          <div class="val-detail-id">
+            <h2 class="card-title">${esc(label)}</h2>
+            <div class="card-sub">${esc(subtitle)}</div>
+          </div>
+          <div class="val-badges">
+            <span class="pill ${activeCount === members.length ? "green" : "amber"}">${activeCount}/${members.length} active</span>
+          </div>
+        </div>
+
+        <div class="val-kpis">
+          <div class="val-kpi">
+            <div class="kpi-label">Total Balance</div>
+            <div class="kpi-value val-kpi-value">${fmtEth(sum("balanceEth"), 4)}</div>
+            <div class="card-sub mono">Effective: ${fmtNum(sum("effectiveBalanceEth"))} ${esc(sym)}</div>
+          </div>
+          <div class="val-kpi">
+            <div class="kpi-label">Avg Attestation Efficiency</div>
+            <div class="kpi-value val-kpi-value">${avgEff !== null ? `${avgEff.toFixed(1)}%` : "—"}</div>
+            <div class="card-sub mono">Lowest: ${minEff !== null ? `${minEff.toFixed(1)}%` : "—"}</div>
+          </div>
+          <div class="val-kpi val-kpi-delta">
+            <div class="kpi-label">24h / 7d Delta</div>
+            <div class="kpi-value val-kpi-value">${fmtSignedEth(d24)}</div>
+            <div class="card-sub mono">7d: ${fmtSignedEth(d7)}</div>
+          </div>
+          <div class="val-kpi">
+            <div class="kpi-label">Next Sweep</div>
+            <div class="kpi-value val-kpi-value">${sweeps.length ? esc(fmtSweepEta(sweeps[0])) : "—"}</div>
+            <div class="card-sub mono">${sweeps.length ? `${sweeps.length} upcoming${payout > 0 ? ` · ~${esc(fmtEth(payout, 4))}` : ""}` : "No sweep estimate yet"}</div>
+          </div>
+        </div>
+
+        <div class="val-spark-section">
+          ${renderDailyRewards(members.map((v) => v.index))}
+        </div>
+
+        <div class="table-wrap vg-members">
+          <table>
+            <thead><tr><th>Validator</th><th>Status</th><th>Balance</th><th>Efficiency</th><th>24h</th></tr></thead>
+            <tbody>
+              ${members
+                .map(
+                  (v) => `
+                <tr class="vg-member-row" data-vg-open="${esc(v.index)}" tabindex="0" role="button" title="Open validator #${esc(v.index)}">
+                  <td class="mono"><strong>#${esc(v.index)}</strong></td>
+                  <td>${statusPill(v.status)}</td>
+                  <td class="mono">${fmtEth(v.balanceEth, 4)}</td>
+                  <td class="mono">${esc(fmtEffPct(v))}</td>
+                  <td class="mono">${fmtSignedEth(v.delta24hEth)}</td>
+                </tr>`,
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      ${renderProposalsCard(
+        (snap.beacon?.proposals || []).filter((p) => ids.has(String(p.validatorIndex))),
+        { showValidator: true },
+      )}
+
+      ${renderWithdrawalsCard(groupWithdrawals, {
+        limit: 10,
+        emptyMessage: `No withdrawal sweeps recorded yet for ${label}.`,
+        sweepContext: snap.beacon?.withdrawalSweep || null,
+        validators: members,
+      })}
+    </div>`;
+}
+
+// ----- Daily attestation rewards (validator + group) -----
+
+const rewardsCache = new Map();
+const REWARDS_TTL_MS = 5 * 60 * 1000;
+const REWARDS_RETRY_MS = 30 * 1000;
+const DAY_MS = 86_400_000;
+
+function rewardsKey(ids) {
+  return `${state.sampleMode ? "sample" : "live"}:${[...new Set(ids.map(String))].sort().join(",")}`;
+}
+
+async function ensureDailyRewards(ids = []) {
+  const list = [...new Set(ids.map(String))].filter((id) => /^\d{1,12}$/.test(id)).slice(0, 1000);
+  if (!list.length) return;
+  const key = rewardsKey(list);
+  const entry = rewardsCache.get(key);
+  if (entry && (entry.loading || Date.now() < entry.nextFetchAt)) return;
+
+  rewardsCache.set(key, { ...(entry || {}), loading: true, nextFetchAt: Infinity });
+  try {
+    const qs = new URLSearchParams({
+      ids: list.join(","),
+      days: "7",
+      tz: String(new Date().getTimezoneOffset()),
+    });
+    if (state.sampleMode) qs.set("sample", "1");
+    const data = await api(`/api/validators/rewards/daily?${qs}`);
+    rewardsCache.set(key, {
+      days: Array.isArray(data.days) ? data.days : [],
+      loading: false,
+      error: null,
+      nextFetchAt: Date.now() + REWARDS_TTL_MS,
+    });
+  } catch (err) {
+    rewardsCache.set(key, {
+      ...(entry || {}),
+      loading: false,
+      error: err.message || "Failed to load daily rewards",
+      nextFetchAt: Date.now() + REWARDS_RETRY_MS,
+    });
+  }
+  // Keep the cache small: drop the oldest entries beyond 40 selections.
+  while (rewardsCache.size > 40) rewardsCache.delete(rewardsCache.keys().next().value);
+  if (state.view === "validators") render();
+}
+
+function parseLocalDate(isoDate) {
+  const [y, m, d] = String(isoDate).split("-").map(Number);
+  return new Date(y, (m || 1) - 1, d || 1);
+}
+
+const REWARD_SEGMENTS = [
+  { key: "syncGwei", cls: "sync", label: "Sync committee" },
+  { key: "proposalGwei", cls: "proposal", label: "Block proposals" },
+  { key: "elGwei", cls: "el", label: "Tips & MEV (to fee recipient)" },
+];
+
+function renderDailyRewards(ids = []) {
+  const header = (extra = "") => `
+    <div class="rw-head">
+      <div>
+        <div class="kpi-label">Daily Rewards</div>
+        <div class="card-sub">Last 7 days · attestations, sync committee, block proposals, and tips & MEV</div>
+      </div>
+      ${extra}
+    </div>`;
+  const entry = rewardsCache.get(rewardsKey(ids));
+  if (!entry?.days) {
+    const msg = entry?.error ? `Couldn't load daily rewards: ${esc(entry.error)}` : "Loading daily rewards…";
+    return `${header()}<div class="card-sub rw-empty">${msg}</div>`;
+  }
+  const toEth = (g) => g / 1e9;
+  const idSet = new Set(ids.map(String));
+  const days = entry.days.map((d) => ({
+    ...d,
+    syncGwei: Number(d.syncGwei) || 0,
+    proposalGwei: Number(d.proposalGwei) || 0,
+    elGwei: Number(d.elGwei) || 0,
+    sweptGwei: 0,
+  }));
+  if (!days.some((d) => d.epochs > 0 || d.syncGwei || d.proposals)) {
+    return `${header()}<div class="card-sub rw-empty">Waiting for completed epoch rewards from your Beacon API.</div>`;
+  }
+  for (const w of state.snapshot?.beacon?.withdrawals || []) {
+    if (!idSet.has(String(w.validatorIndex))) continue;
+    const ts = Date.parse(w.timestamp);
+    if (!Number.isFinite(ts)) continue;
+    const day = days.find((d) => ts >= d.startMs && ts < d.startMs + DAY_MS);
+    if (day) day.sweptGwei += Number(w.amountGwei) || 0;
+  }
+
+  const sym = getCurrencySymbol();
+  const sumOf = (field) => days.reduce((a, d) => a + (Number(d[field]) || 0), 0);
+  const att = sumOf("rewardGwei");
+  const ideal = sumOf("idealGwei");
+  const sync = sumOf("syncGwei");
+  const prop = sumOf("proposalGwei");
+  const el = sumOf("elGwei");
+  const missed = sumOf("missed");
+  const proposals = sumOf("proposals");
+  const missingEl = sumOf("proposalsMissingEl");
+  const swept = sumOf("sweptGwei");
+  const toBalance = att + sync + prop;
+  const effPct = ideal > 0 ? Math.max(0, (att / ideal) * 100) : null;
+  const anyAmber = days.some((d) => d.epochs && (d.rewardGwei < 0 || (d.idealGwei > 0 && d.rewardGwei / d.idealGwei < 0.98)));
+  const dayTotal = (d) => d.rewardGwei + d.syncGwei + d.proposalGwei + d.elGwei;
+
+  const W = 640;
+  const H = 172;
+  const L = 58;
+  const R = 0;
+  const T = 22;
+  const B = 24;
+  const vals = days.flatMap((d) => [toEth(Math.max(d.rewardGwei, 0) + d.syncGwei + d.proposalGwei + d.elGwei), toEth(d.rewardGwei)]);
+  const hi = Math.max(...vals, 0) * 1.1 || 1e-6;
+  const lo = Math.min(...vals, 0) * 1.1;
+  const y = (v) => T + (H - T - B) * (1 - (v - lo) / (hi - lo || 1));
+  const slot = (W - L - R) / days.length;
+  const barW = Math.min(44, slot * 0.6);
+  const ticks = [lo < 0 ? lo : null, 0, hi / 2, hi].filter((t) => t !== null);
+  const decimals = hi >= 0.1 ? 3 : hi >= 0.01 ? 4 : 5;
+
+  const grid = ticks
+    .map(
+      (t) => `
+      <line x1="${L}" x2="${W - R}" y1="${y(t).toFixed(1)}" y2="${y(t).toFixed(1)}" class="rw-grid ${t === 0 ? "zero" : ""}"></line>
+      <text x="${L - 6}" y="${(y(t) + 4).toFixed(1)}" text-anchor="end" class="rw-axis">${t.toFixed(decimals)}</text>`,
+    )
+    .join("");
+
+  const todayIdx = days.length - 1;
+  const bars = days
+    .map((d, i) => {
+      const cx = L + slot * i + slot / 2;
+      const x = (cx - barW / 2).toFixed(1);
+      const date = parseLocalDate(d.date);
+      const dayLabel = i === todayIdx ? "Today" : date.toLocaleDateString(undefined, { weekday: "short", day: "numeric" });
+      const fullDate = date.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "short" });
+      const attEth = toEth(d.rewardGwei);
+      const dayEff = d.idealGwei > 0 ? d.rewardGwei / d.idealGwei : 1;
+      const tipParts = [
+        `${fullDate}${i === todayIdx ? " (so far)" : ""}`,
+        `${fmtSignedEth(toEth(dayTotal(d)))} total`,
+        d.epochs ? `Attestations ${fmtSignedEth(attEth)}${d.idealGwei > 0 ? ` (${(Math.max(0, dayEff) * 100).toFixed(1)}% of expected)` : ""}` : null,
+        d.syncGwei ? `Sync committee ${fmtSignedEth(toEth(d.syncGwei))}` : null,
+        d.proposals ? `${fmtNum(d.proposals)} block${d.proposals === 1 ? "" : "s"} proposed: ${fmtSignedEth(toEth(d.proposalGwei))} consensus` : null,
+        d.elGwei ? `Tips & MEV ${fmtSignedEth(toEth(d.elGwei))}` : null,
+        d.proposalsMissingEl ? `Tips & MEV unknown for ${fmtNum(d.proposalsMissingEl)} block${d.proposalsMissingEl === 1 ? "" : "s"}` : null,
+        d.missed ? `${fmtNum(d.missed)} missed attestation${d.missed === 1 ? "" : "s"}` : null,
+        d.suboptimal ? `${fmtNum(d.suboptimal)} late/suboptimal` : null,
+        d.sweptGwei ? `${fmtEth(d.sweptGwei / 1e9, 4)} swept` : null,
+      ].filter(Boolean);
+
+      const partial = i === todayIdx ? "partial" : "";
+      const attTop = Math.min(y(attEth), y(0));
+      const attH = Math.abs(y(attEth) - y(0));
+      const cls = attEth < 0 || dayEff < 0.98 ? "missed" : "ok";
+      let base = Math.max(attEth, 0);
+      let top = attTop;
+      const segs = REWARD_SEGMENTS.map((seg) => {
+        const v = toEth(d[seg.key]);
+        if (v <= 0) return "";
+        const y1 = y(base + v);
+        const h = y(base) - y1;
+        base += v;
+        top = Math.min(top, y1);
+        return h > 0.4 ? `<rect x="${x}" y="${y1.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" class="rw-bar ${seg.cls} ${partial}"></rect>` : "";
+      }).join("");
+
+      const markers = [
+        d.proposals ? `<text class="rw-mark rw-prop">◆</text>` : null,
+        d.missed ? `<circle r="3" class="rw-miss-dot"></circle>` : null,
+        d.sweptGwei ? `<text class="rw-mark rw-sweep">↓</text>` : null,
+      ].filter(Boolean);
+      const markerY = top - 6;
+      const markerHtml = markers
+        .map((m, k) => {
+          const mx = cx + (k - (markers.length - 1) / 2) * 11;
+          return m.startsWith("<circle")
+            ? m.replace("<circle", `<circle cx="${mx.toFixed(1)}" cy="${(markerY - 4).toFixed(1)}"`)
+            : m.replace("<text", `<text x="${mx.toFixed(1)}" y="${markerY.toFixed(1)}" text-anchor="middle"`);
+        })
+        .join("");
+
+      return `
+        <g class="rw-day">
+          <title>${esc(tipParts.join(" · "))}</title>
+          <rect x="${(cx - slot / 2).toFixed(1)}" y="${T}" width="${slot.toFixed(1)}" height="${H - T - B}" class="rw-hit"></rect>
+          ${d.epochs ? `<rect x="${x}" y="${attTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, attH).toFixed(1)}" class="rw-bar ${cls} ${partial}"></rect>` : ""}
+          ${segs}
+          ${markerHtml}
+          <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="rw-axis ${i === todayIdx ? "today" : ""}">${esc(dayLabel)}</text>
+        </g>`;
+    })
+    .join("");
+
+  const summary = `
+    <div class="rw-summary">
+      <span><span class="mono rw-strong">${fmtSignedEth(toEth(toBalance))}</span> to validator balance</span>
+      ${el > 0 ? `<span><span class="mono rw-strong rw-pink">${fmtSignedEth(toEth(el))}</span> tips & MEV</span>` : ""}
+      <span><span class="mono rw-strong">${effPct !== null ? `${effPct.toFixed(1)}%` : "—"}</span> attestation efficiency</span>
+      <span><span class="mono rw-strong ${missed ? "text-warn" : ""}">${fmtNum(missed)}</span> missed</span>
+    </div>`;
+
+  const rpcConfigured = Boolean(state.snapshot?.settings?.executionRpcConfigured) || state.sampleMode;
+  const missingNote = missingEl
+    ? `<div class="card-sub rw-note">${
+        rpcConfigured
+          ? `Pricing tips & MEV for ${fmtNum(missingEl)} block${missingEl === 1 ? "" : "s"}… (see Block Proposals for any errors)`
+          : `Tips & MEV aren't included for ${fmtNum(missingEl)} proposed block${missingEl === 1 ? "" : "s"}. <button type="button" class="link-btn" data-nav="setup">Connect your execution client</button> to add them.`
+      }</div>`
+    : "";
+
+  const legendSeg = (cls, label) => `<span><i class="rw-swatch ${cls}"></i>${label}</span>`;
+  return `${header(summary)}
+    <svg class="rw-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Daily validator rewards in ${esc(sym)} for the last 7 days">
+      ${grid}
+      ${bars}
+    </svg>
+    <div class="rw-legend">
+      <span class="rw-unit">${esc(sym)} per day</span>
+      <div class="rw-legend-items">
+        ${legendSeg("ok", "Attestations")}
+        ${anyAmber ? legendSeg("missed", "Attestations below 98%") : ""}
+        ${sync ? legendSeg("sync", "Sync committee") : ""}
+        ${prop ? legendSeg("proposal", "Block proposals") : ""}
+        ${el ? legendSeg("el", "Tips & MEV") : ""}
+        ${missed ? `<span><i class="rw-dot"></i>Missed attestations</span>` : ""}
+        ${proposals ? `<span><b class="rw-prop">◆</b>Block proposed</span>` : ""}
+        ${swept ? `<span><b class="rw-sweep-text">↓</b>Withdrawal sweep</span>` : ""}
+      </div>
+    </div>
+    ${missingNote}`;
+}
+
+function fmtRelativeUpcoming(iso) {
+  const ms = Date.parse(iso || "");
+  if (!Number.isFinite(ms)) return "";
+  const sec = Math.round((ms - Date.now()) / 1000);
+  if (sec <= 0) return "Imminent";
+  if (sec < 60) return `in ${sec}s`;
+  return `in ~${fmtDuration(sec)}`;
+}
+
+function renderProposalsCard(proposals = [], { showValidator = false, title = "Block Proposals" } = {}) {
+  const rows = proposals
+    .filter((p) => p.status === "proposed" || p.status === "missed")
+    .sort((a, b) => Number(b.slot) - Number(a.slot))
+    .slice(0, 20);
+  const upcoming = proposals
+    .filter((p) => p.status === "scheduled")
+    .sort((a, b) => Number(a.slot) - Number(b.slot));
+  const rpcConfigured = Boolean(state.snapshot?.settings?.executionRpcConfigured) || state.sampleMode;
+  const sumGwei = (field) => rows.reduce((a, p) => a + (Number(p[field]) || 0), 0);
+  const clTotal = sumGwei("clRewardGwei");
+  const elTotal = sumGwei("elRewardGwei");
+  const proposedCount = rows.filter((p) => p.status === "proposed").length;
+
+  const elCell = (p) => {
+    if (p.status !== "proposed") return `<span class="card-sub">—</span>`;
+    if (Number.isFinite(p.elRewardGwei)) return `<span class="mono">${fmtEth(p.elRewardGwei / 1e9, 5)}</span>`;
+    if (!rpcConfigured) return `<span class="card-sub" title="Connect your execution client RPC in Setup">Not connected</span>`;
+    if (p.elError) return `<span class="text-warn" title="${esc(p.elError)}">Unavailable</span>`;
+    if (!p.blockNumber) return `<span class="card-sub">Waiting for block…</span>`;
+    return `<span class="card-sub">Pricing…</span>`;
+  };
+  const builtBy = (p) => {
+    if (p.status !== "proposed") return "";
+    if (p.elKind === "mev-boost") {
+      const tip = [p.builder, p.paidTo ? `Paid ${p.paidTo}` : ""].filter(Boolean).join(" · ");
+      return `<span class="pill sky" title="${esc(tip)}">MEV-Boost</span>${p.builder ? `<div class="card-sub">${esc(p.builder)}</div>` : ""}`;
+    }
+    if (p.elKind === "local") return `<span class="pill">Local</span>`;
+    return `<span class="card-sub">—</span>`;
+  };
+
+  const upcomingHtml = upcoming.length
+    ? `<div class="prop-upcoming-list">
+        ${upcoming
+          .map((p) => {
+            const eta = fmtRelativeUpcoming(p.timestamp);
+            return `
+          <div class="prop-upcoming">
+            <div class="prop-upcoming-main">
+              <span class="prop-diamond" aria-hidden="true">◆</span>
+              <strong>Upcoming proposal</strong>
+              <span class="mono prop-slot">Slot ${fmtNum(p.slot)}</span>
+              ${showValidator ? `<span class="pill mono">#${esc(p.validatorIndex)}</span>` : ""}
+            </div>
+            <div class="prop-upcoming-time mono">
+              ${eta ? `<span class="prop-eta">${esc(eta)}</span>` : ""}
+              <span class="card-sub">${esc(fmtShortTime(p.timestamp))}</span>
+            </div>
+          </div>`;
+          })
+          .join("")}
+      </div>`
+    : "";
+
+  const headerPills = [
+    upcoming.length
+      ? `<span class="pill gold">${upcoming.length === 1 ? "Upcoming" : `${upcoming.length} upcoming`}</span>`
+      : "",
+    proposedCount
+      ? `<span class="pill green mono">${fmtEth((clTotal + elTotal) / 1e9, 4)} · ${proposedCount} proposed</span>`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("");
+
+  return `
+    <section class="card ${upcoming.length ? "prop-card-upcoming" : ""}">
+      <div class="card-header ${!rows.length && !upcoming.length ? "prop-header-empty" : ""}">
+        <h2 class="card-title">${esc(title)}</h2>
+        ${headerPills ? `<div class="prop-header-pills">${headerPills}</div>` : ""}
+      </div>
+      ${upcomingHtml}
+      ${
+        rows.length
+          ? `<div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Slot</th>
+                    ${showValidator ? "<th>Validator</th>" : ""}
+                    <th>When</th>
+                    <th>Status</th>
+                    <th title="Consensus reward paid to validator balance">Consensus</th>
+                    <th title="Priority fees &amp; MEV paid to fee recipient">Tips &amp; MEV</th>
+                    <th>Built by</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${rows
+                    .map(
+                      (p) => `
+                    <tr>
+                      <td class="mono">${fmtNum(p.slot)}</td>
+                      ${showValidator ? `<td class="mono">#${esc(p.validatorIndex)}</td>` : ""}
+                      <td class="card-sub">${esc(fmtShortTime(p.timestamp))}</td>
+                      <td>${p.status === "proposed" ? `<span class="pill green">Proposed</span>` : `<span class="pill red">Missed</span>`}</td>
+                      <td class="mono">${p.status === "proposed" ? (Number.isFinite(p.clRewardGwei) ? fmtEth(p.clRewardGwei / 1e9, 5) : `<span class="card-sub">Pricing…</span>`) : "—"}</td>
+                      <td>${elCell(p)}</td>
+                      <td>${builtBy(p)}</td>
+                    </tr>`,
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>`
+          : !upcoming.length
+            ? `<div class="card-sub">No proposals recorded yet.</div>`
+            : ""
+      }
+      ${
+        rows.some((p) => p.status === "proposed") && !rpcConfigured
+          ? `<div class="card-sub rw-note">Tips &amp; MEV need your execution client's read-only RPC. <button type="button" class="link-btn" data-nav="setup">Set it up</button></div>`
+          : ""
+      }
+    </section>`;
+}
+
+// ----- Grouping actions -----
+
+async function assignValidatorsToGroup(ids, rawGroup, { quiet = false } = {}) {
+  const idList = [...new Set(ids.map(String))];
+  if (!idList.length) return false;
+  const group = String(rawGroup || "").replace(/\s+/g, " ").trim();
+  if (group.length > 40) {
+    showToast("Group name must be 40 characters or fewer");
+    return false;
+  }
+  const validators = state.snapshot?.beacon?.validators || [];
+  const idSet = new Set(idList);
+  try {
+    let applied = group;
+    if (!state.sampleMode) {
+      const aliases = {};
+      for (const v of validators) {
+        if (idSet.has(String(v.index)) && v.pubkey) aliases[String(v.index)] = v.pubkey;
+      }
+      const res = await api("/api/validators/group", {
+        method: "PUT",
+        body: JSON.stringify({ validators: idList, group, aliases }),
+      });
+      if (state.snapshot?.settings && res.validatorGroups) {
+        state.snapshot.settings.validatorGroups = res.validatorGroups;
+      }
+      applied = res.group || "";
+    }
+    for (const v of validators) {
+      if (idSet.has(String(v.index))) v.group = applied;
+    }
+    if (!quiet) {
+      const noun = `${idList.length} validator${idList.length === 1 ? "" : "s"}`;
+      showToast(applied ? `Moved ${noun} to “${applied}”` : `Removed ${noun} from their group`);
+    }
+    return applied;
+  } catch (err) {
+    showToast(err.message);
+    return false;
+  }
+}
+
+async function assignCheckedToGroup(group) {
+  const ids = [...valUi.checked];
+  valUi.pickerOpen = false;
+  valUi.pickerQuery = "";
+  const result = await assignValidatorsToGroup(ids, group);
+  if (result !== false) valUi.checked.clear();
+  render();
+}
+
+async function createGroupFromChecked() {
+  const name = valUi.newName.replace(/\s+/g, " ").trim();
+  if (!name) {
+    showToast("Give the new group a name");
+    $("#vg-new-name")?.focus();
+    return;
+  }
+  if (!valUi.checked.size) {
+    showToast("Tick at least one validator to put in the group");
+    return;
+  }
+  const applied = await assignValidatorsToGroup([...valUi.checked], name, { quiet: true });
+  if (applied) {
+    const n = valUi.checked.size;
+    valUi.checked.clear();
+    valUi.selectMode = false;
+    valUi.creating = false;
+    valUi.newName = "";
+    valUi.groupKey = applied;
+    valUi.collapsed.delete(applied);
+    showToast(`Created group “${applied}” with ${n} validator${n === 1 ? "" : "s"}`);
+  }
+  render();
+}
+
+async function renameValidatorGroup(oldName, rawNewName) {
+  const newName = String(rawNewName || "").replace(/\s+/g, " ").trim();
+  valUi.renaming = null;
+  if (!newName || newName === oldName) {
+    render();
+    return;
+  }
+  const members = (state.snapshot?.beacon?.validators || []).filter((v) => v.group === oldName);
+  const applied = await assignValidatorsToGroup(
+    members.map((v) => v.index),
+    newName,
+    { quiet: true },
+  );
+  if (applied) {
+    if (valUi.groupKey === oldName) valUi.groupKey = applied;
+    if (valUi.collapsed.delete(oldName)) {
+      valUi.collapsed.add(applied);
+      saveCollapsedGroups();
+    }
+    showToast(`Renamed “${oldName}” to “${applied}”`);
+  }
+  render();
+}
+
+async function deleteValidatorGroup(name) {
+  valUi.menuGroup = null;
+  const members = (state.snapshot?.beacon?.validators || []).filter((v) => v.group === name);
+  const result = await assignValidatorsToGroup(
+    members.map((v) => v.index),
+    "",
+    { quiet: true },
+  );
+  if (result !== false) {
+    if (valUi.groupKey === name) valUi.groupKey = null;
+    if (valUi.collapsed.delete(name)) saveCollapsedGroups();
+    showToast(`Deleted group “${name}” · ${members.length} validator${members.length === 1 ? "" : "s"} moved to Ungrouped`);
+  }
+  render();
+}
+
+function toggleCheckedValidator(id, { range = false } = {}) {
+  if (range && valUi.lastChecked && valUi.lastChecked !== id) {
+    const order = $$("#vg-scroll [data-vg-row]").map((el) => el.dataset.vgRow);
+    const a = order.indexOf(valUi.lastChecked);
+    const b = order.indexOf(id);
+    if (a >= 0 && b >= 0) {
+      const [from, to] = a < b ? [a, b] : [b, a];
+      for (const rid of order.slice(from, to + 1)) valUi.checked.add(rid);
+      valUi.lastChecked = id;
+      return;
+    }
+  }
+  if (valUi.checked.has(id)) valUi.checked.delete(id);
+  else valUi.checked.add(id);
+  valUi.lastChecked = id;
+}
+
+function toggleCheckedGroup(key) {
+  const members = (state.snapshot?.beacon?.validators || []).filter(
+    (v) => groupKeyOf(v) === key && matchesValidatorSearch(v, valUi.search),
+  );
+  const ids = members.map((v) => String(v.index));
+  const allChecked = ids.length > 0 && ids.every((id) => valUi.checked.has(id));
+  for (const id of ids) {
+    if (allChecked) valUi.checked.delete(id);
+    else valUi.checked.add(id);
+  }
+}
+
+function refreshValidatorList() {
+  const scroller = $("#vg-scroll");
+  if (!scroller || !state.snapshot) return;
+  const all = state.snapshot.beacon?.validators || [];
+  scroller.innerHTML = renderValidatorSections(all, getActiveValidator(all));
+  applyValidatorGroupingDomState(scroller);
+}
+
+function openValidatorFromGroup(id) {
+  state.selectedValidator = String(id);
+  valUi.groupKey = null;
+  render();
+  scrollSelectedValidatorIntoView();
+}
+
+function handleValidatorGroupingClick(e) {
+  const t = e.target;
+  if (!(t instanceof Element)) return;
+
+  if (t.closest("#btn-vg-select")) {
+    valUi.selectMode = !valUi.selectMode;
+    valUi.creating = false;
+    valUi.newName = "";
+    valUi.checked.clear();
+    valUi.lastChecked = null;
+    valUi.pickerOpen = false;
+    valUi.menuGroup = null;
+    valUi.renaming = null;
+    render();
+    return;
+  }
+  if (t.closest("#btn-vg-new")) {
+    valUi.selectMode = true;
+    valUi.creating = true;
+    valUi.newName = "";
+    valUi.checked.clear();
+    valUi.lastChecked = null;
+    valUi.pickerOpen = false;
+    valUi.menuGroup = null;
+    valUi.renaming = null;
+    render();
+    $("#vg-new-name")?.focus();
+    return;
+  }
+  if (t.closest("#btn-vg-create")) {
+    createGroupFromChecked();
+    return;
+  }
+  if (t.closest("#vg-new-name")) return;
+  if (t.closest("#btn-vg-picker")) {
+    valUi.pickerOpen = !valUi.pickerOpen;
+    valUi.pickerQuery = "";
+    render();
+    if (valUi.pickerOpen) $("#vg-picker-input")?.focus();
+    return;
+  }
+  if (t.closest("#btn-vg-ungroup")) {
+    assignCheckedToGroup("");
+    return;
+  }
+  const assignBtn = t.closest("[data-vg-assign]");
+  if (assignBtn) {
+    assignCheckedToGroup(assignBtn.dataset.vgAssign);
+    return;
+  }
+  const menuBtn = t.closest("[data-vg-menu]");
+  if (menuBtn) {
+    valUi.menuGroup = valUi.menuGroup === menuBtn.dataset.vgMenu ? null : menuBtn.dataset.vgMenu;
+    render();
+    return;
+  }
+  const renameBtn = t.closest("[data-vg-rename]");
+  if (renameBtn) {
+    valUi.renaming = renameBtn.dataset.vgRename;
+    valUi.menuGroup = null;
+    render();
+    const input = $("#vg-rename-input");
+    input?.focus();
+    input?.select();
+    return;
+  }
+  const deleteBtn = t.closest("[data-vg-delete]");
+  if (deleteBtn) {
+    deleteValidatorGroup(deleteBtn.dataset.vgDelete);
+    return;
+  }
+  if (t.closest("[data-vg-popover], .vg-rename, #vg-search")) return;
+
+  const collapseBtn = t.closest("[data-vg-collapse]");
+  if (collapseBtn) {
+    const key = collapseBtn.dataset.vgCollapse;
+    if (valUi.collapsed.has(key)) valUi.collapsed.delete(key);
+    else valUi.collapsed.add(key);
+    valUi.menuGroup = null;
+    saveCollapsedGroups();
+    render();
+    return;
+  }
+  const row = t.closest("[data-vg-row]");
+  if (row) {
+    const id = row.dataset.vgRow;
+    valUi.menuGroup = null;
+    if (valUi.selectMode) {
+      toggleCheckedValidator(id, { range: e.shiftKey });
+      render();
+    } else {
+      state.selectedValidator = id;
+      valUi.groupKey = null;
+      render();
+    }
+    return;
+  }
+  const head = t.closest("[data-vg-head]");
+  if (head) {
+    const key = head.dataset.vgHead;
+    if (valUi.selectMode) {
+      toggleCheckedGroup(key);
+    } else {
+      valUi.groupKey = key;
+      valUi.menuGroup = null;
+      if (valUi.collapsed.delete(key)) saveCollapsedGroups();
+    }
+    render();
+    return;
+  }
+  if (t.closest("[data-vg-all]")) {
+    valUi.groupKey = ALL_VALIDATORS_KEY;
+    valUi.menuGroup = null;
+    if (valUi.collapsed.size) {
+      valUi.collapsed.clear();
+      saveCollapsedGroups();
+    }
+    render();
+    return;
+  }
+  const memberRow = t.closest("[data-vg-open]");
+  if (memberRow) {
+    openValidatorFromGroup(memberRow.dataset.vgOpen);
+  }
+}
+
+function handleValidatorGroupingKeydown(e) {
+  const t = e.target;
+  if (!(t instanceof Element)) return;
+  if (t.id === "vg-new-name") {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      createGroupFromChecked();
+    } else if (e.key === "Escape") {
+      valUi.selectMode = false;
+      valUi.creating = false;
+      valUi.checked.clear();
+      render();
+    }
+    return;
+  }
+  if (t.id === "vg-picker-input") {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const first = $("#vg-picker-opts [data-vg-assign]");
+      if (first) assignCheckedToGroup(first.dataset.vgAssign);
+    } else if (e.key === "Escape") {
+      valUi.pickerOpen = false;
+      render();
+      $("#btn-vg-picker")?.focus();
+    }
+    return;
+  }
+  if (t.id === "vg-rename-input") {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      renameValidatorGroup(t.dataset.vgRenameInput, t.value);
+    } else if (e.key === "Escape") {
+      valUi.renaming = null;
+      render();
+    }
+    return;
+  }
+  if (t.id === "vg-search") {
+    if (e.key === "Escape" && valUi.search) {
+      valUi.search = "";
+      t.value = "";
+      refreshValidatorList();
+    }
+    return;
+  }
+  if (e.key === "Escape" && (valUi.menuGroup || valUi.pickerOpen)) {
+    valUi.menuGroup = null;
+    valUi.pickerOpen = false;
+    render();
+    return;
+  }
+  if ((e.key === "Enter" || e.key === " ") && t.matches("[data-vg-row], [data-vg-head], [data-vg-all], [data-vg-open]")) {
+    e.preventDefault();
+    t.click();
+  }
+}
+
+function handleValidatorGroupingInput(e) {
+  const t = e.target;
+  if (t.id === "vg-new-name") {
+    valUi.newName = t.value;
+    const btn = $("#btn-vg-create");
+    if (btn) btn.disabled = !(t.value.trim() && valUi.checked.size);
+  } else if (t.id === "vg-search") {
+    valUi.search = t.value;
+    refreshValidatorList();
+  } else if (t.id === "vg-picker-input") {
+    valUi.pickerQuery = t.value;
+    const opts = $("#vg-picker-opts");
+    if (opts) opts.innerHTML = renderGroupPickerOptions(state.snapshot?.beacon?.validators || []);
+  }
+}
+
+function clearDropHighlight() {
+  $$(".vg-group.drag-over").forEach((el) => el.classList.remove("drag-over"));
+}
+
+function bindValidatorGroupingHandlers(region) {
+  if (!region || region.dataset.vgBound === "1") return;
+  region.dataset.vgBound = "1";
+  region.addEventListener("click", handleValidatorGroupingClick);
+  region.addEventListener("keydown", handleValidatorGroupingKeydown);
+  region.addEventListener("input", handleValidatorGroupingInput);
+  region.addEventListener("focusout", (e) => {
+    const t = e.target;
+    if (vgRerendering || t?.id !== "vg-rename-input" || valUi.renaming !== t.dataset.vgRenameInput) return;
+    renameValidatorGroup(t.dataset.vgRenameInput, t.value);
+  });
+  region.addEventListener("dragstart", (e) => {
+    const row = e.target instanceof Element ? e.target.closest("[data-vg-row]") : null;
+    if (!row || valUi.selectMode) return;
+    e.dataTransfer.setData("text/plain", row.dataset.vgRow);
+    e.dataTransfer.effectAllowed = "move";
+    row.classList.add("dragging");
+  });
+  region.addEventListener("dragover", (e) => {
+    const zone = e.target instanceof Element ? e.target.closest("[data-vg-drop]") : null;
+    if (!zone) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    if (!zone.classList.contains("drag-over")) {
+      clearDropHighlight();
+      zone.classList.add("drag-over");
+    }
+  });
+  region.addEventListener("dragleave", (e) => {
+    const zone = e.target instanceof Element ? e.target.closest("[data-vg-drop]") : null;
+    if (zone && !zone.contains(e.relatedTarget)) zone.classList.remove("drag-over");
+  });
+  region.addEventListener("drop", async (e) => {
+    const zone = e.target instanceof Element ? e.target.closest("[data-vg-drop]") : null;
+    clearDropHighlight();
+    if (!zone) return;
+    e.preventDefault();
+    const id = e.dataTransfer.getData("text/plain");
+    const key = zone.dataset.vgDrop;
+    const v = (state.snapshot?.beacon?.validators || []).find((x) => String(x.index) === id);
+    if (!v || groupKeyOf(v) === key) return;
+    await assignValidatorsToGroup([id], key === UNGROUPED_KEY ? "" : key);
+    render();
+  });
+  region.addEventListener("dragend", () => {
+    clearDropHighlight();
+    $$(".vg-row.dragging").forEach((el) => el.classList.remove("dragging"));
+  });
+}
+
+// Close the group picker / group menu when clicking anywhere else or pressing Escape.
+document.addEventListener("click", (e) => {
+  if (!valUi.pickerOpen && !valUi.menuGroup) return;
+  const t = e.target;
+  if (t instanceof Element && t.closest("[data-vg-popover], #btn-vg-picker, [data-vg-menu]")) return;
+  if (!document.body.contains(t)) return;
+  valUi.pickerOpen = false;
+  valUi.menuGroup = null;
+  if (state.view === "validators") render();
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || (!valUi.pickerOpen && !valUi.menuGroup)) return;
+  valUi.pickerOpen = false;
+  valUi.menuGroup = null;
+  if (state.view === "validators") render();
+});
 
 function updateChronometerTick() {
   const clock = state.snapshot?.beacon?.clock;
@@ -993,17 +2243,42 @@ function renderCockpit(snap) {
   `;
 }
 
+function getWatchlistEntries(snap) {
+  if (snap?.sample) {
+    return (snap.beacon?.validators || []).map((v) => ({
+      id: String(v.index),
+      group: v.group || "",
+      pubkey: v.pubkey || "",
+    }));
+  }
+  const watchlist = snap?.settings?.validators || [];
+  const groups = snap?.settings?.validatorGroups || {};
+  const byId = new Map();
+  for (const v of snap?.beacon?.validators || []) {
+    byId.set(String(v.index), v);
+    if (v.pubkey) byId.set(v.pubkey.toLowerCase(), v);
+  }
+  return watchlist.map((id) => {
+    const match = byId.get(String(id)) || byId.get(String(id).toLowerCase());
+    return {
+      id: String(id),
+      group: groups[id] || match?.group || "",
+      pubkey: match?.pubkey || (String(id).startsWith("0x") ? String(id) : ""),
+    };
+  });
+}
+
 function renderValidatorWatchlistPills(snap) {
-  const watchlist = snap.settings?.validators || [];
-  const groups = snap.settings?.validatorGroups || {};
-  if (!watchlist.length) return "";
+  const entries = getWatchlistEntries(snap);
+  if (!entries.length) return "";
+
   return `<div class="val-watchlist-pills">
-    ${watchlist
-      .map((id) => {
-        const g = groups[id] || "";
+    ${entries
+      .map(({ id }) => {
+        const label = id.startsWith("0x") ? shortHex(id) : `#${id}`;
         return `
       <span class="pill mono">
-        ${esc(id.startsWith("0x") ? shortHex(id) : `#${id}`)}${g ? ` <span class="card-sub">· ${esc(g)}</span>` : ""}
+        ${esc(label)}
         <button type="button" class="pill-remove" data-remove-val="${esc(id)}" title="Remove" aria-label="Remove ${esc(id)}">×</button>
       </span>`;
       })
@@ -1011,20 +2286,139 @@ function renderValidatorWatchlistPills(snap) {
   </div>`;
 }
 
+let ledgerReqCounter = 0;
+
+function getLedgerKey(validatorIndex, filter = state.ledgerFilter) {
+  return `${state.sampleMode ? "sample" : "live"}:${String(validatorIndex)}:${filter}`;
+}
+
+function matchesLedgerFilter(record, filter) {
+  if (!record) return false;
+  if (filter === "missed") return record.status === "missed";
+  if (filter === "issues") return record.status === "missed" || record.status === "suboptimal";
+  return true;
+}
+
+async function fetchLedgerPage(validatorIndex, { reset = false } = {}) {
+  const filter = state.ledgerFilter;
+  const key = getLedgerKey(validatorIndex, filter);
+  const offset = reset ? 0 : state.ledgerCache.key === key ? state.ledgerCache.records.length : 0;
+  const limit = reset ? 50 : 100;
+  const reqId = ++ledgerReqCounter;
+
+  if (reset) {
+    state.ledgerCache = {
+      key,
+      loading: true,
+      records: [],
+      total: 0,
+      totalAll: 0,
+      issuesCount: 0,
+      missedCount: 0,
+      hasMore: false,
+      retentionEpochs: 1600,
+      error: null,
+    };
+  } else {
+    state.ledgerCache.loading = true;
+    state.ledgerCache.error = null;
+  }
+
+  try {
+    const qs = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+      filter,
+    });
+    if (state.sampleMode) qs.set("sample", "1");
+    const data = await api(`/api/validators/${encodeURIComponent(validatorIndex)}/attestations?${qs}`);
+    if (reqId !== ledgerReqCounter) return;
+    if (getLedgerKey(validatorIndex, state.ledgerFilter) !== key) return;
+
+    const incoming = Array.isArray(data.records) ? data.records : [];
+    let merged = incoming;
+    if (!reset && state.ledgerCache.key === key && state.ledgerCache.records.length > 0) {
+      const seen = new Set(state.ledgerCache.records.map((r) => r.epoch));
+      merged = [...state.ledgerCache.records, ...incoming.filter((r) => !seen.has(r.epoch))];
+    }
+    state.ledgerCache = {
+      key,
+      loading: false,
+      records: merged,
+      total: Number(data.total || merged.length),
+      totalAll: Number(data.totalAll || merged.length),
+      issuesCount: Number(data.issuesCount || 0),
+      missedCount: Number(data.missedCount || 0),
+      hasMore: Boolean(data.hasMore),
+      retentionEpochs: Number(data.retentionEpochs || 1600),
+      error: null,
+    };
+    if (state.view === "validators") {
+      render();
+    }
+  } catch (err) {
+    if (reqId !== ledgerReqCounter) return;
+    state.ledgerCache.loading = false;
+    state.ledgerCache.error = err.message || "Failed to load attestation history";
+    if (state.view === "validators") {
+      render();
+    }
+  }
+}
+
+function getLedgerDisplayData(active) {
+  const filter = state.ledgerFilter;
+  const key = getLedgerKey(active.index, filter);
+  const liveRecent = [...(active.attestations || [])].reverse();
+
+  if (state.ledgerCache.key === key && !state.ledgerCache.error && (state.ledgerCache.records.length > 0 || !state.ledgerCache.loading)) {
+    const byEpoch = new Map();
+    for (const r of state.ledgerCache.records) {
+      byEpoch.set(Number(r.epoch), r);
+    }
+    let addedNew = 0;
+    for (const r of liveRecent) {
+      if (matchesLedgerFilter(r, filter) && !byEpoch.has(Number(r.epoch))) {
+        byEpoch.set(Number(r.epoch), r);
+        addedNew += 1;
+      }
+    }
+    const records = [...byEpoch.values()].sort((a, b) => Number(b.epoch) - Number(a.epoch));
+    return {
+      records,
+      total: Math.max(records.length, state.ledgerCache.total + addedNew),
+      totalAll: Math.max(active.attestationHistoryCount || 0, state.ledgerCache.totalAll + addedNew),
+      issuesCount: state.ledgerCache.issuesCount,
+      missedCount: state.ledgerCache.missedCount,
+      hasMore: state.ledgerCache.hasMore,
+      loading: state.ledgerCache.loading,
+      needsInitialFetch: false,
+    };
+  }
+
+  const fallbackRecords = liveRecent.filter((r) => matchesLedgerFilter(r, filter));
+  const fallbackIssues = liveRecent.filter((r) => r.status === "missed" || r.status === "suboptimal").length;
+  const fallbackMissed = liveRecent.filter((r) => r.status === "missed").length;
+  return {
+    records: fallbackRecords,
+    total: fallbackRecords.length,
+    totalAll: Math.max(liveRecent.length, active.attestationHistoryCount || 0),
+    issuesCount: fallbackIssues,
+    missedCount: fallbackMissed,
+    hasMore: false,
+    loading: state.ledgerCache.key === key && state.ledgerCache.loading,
+    needsInitialFetch: state.ledgerCache.key !== key,
+  };
+}
+
 function renderValidatorDetailRegion(snap) {
   const allValidators = snap.beacon?.validators || [];
   const withdrawals = snap.beacon?.withdrawals || [];
-  const groupBar = renderGroupFilterBar(allValidators);
-  const validators = filterValidatorsByGroup(allValidators, state.selectedGroup);
 
-  if (!state.selectedValidator && validators.length > 0) {
-    state.selectedValidator = validators[0].index;
+  if (!state.selectedValidator && allValidators.length > 0) {
+    state.selectedValidator = allValidators[0].index;
   }
-  const active =
-    validators.find((v) => v.index === state.selectedValidator) ||
-    validators[0] ||
-    allValidators[0] ||
-    null;
+  const active = getActiveValidator(allValidators);
 
   if (!active) {
     const watchlist = snap.settings?.validators || [];
@@ -1062,35 +2456,19 @@ function renderValidatorDetailRegion(snap) {
     return `<div class="card"><div class="card-sub">Add a validator above and configure your read-only Beacon API URL in <strong>Setup</strong> (or enable <strong>Sample Preview</strong>) to inspect per-validator metrics.</div></div>`;
   }
 
+  pruneValidatorGroupingUi(allValidators);
+  const picker = renderValidatorPicker(snap, allValidators, active);
+  const groupMembers = getSelectedGroupMembers(allValidators);
+  if (groupMembers) {
+    return `<div class="split-view vg-split">${picker}${renderGroupDetail(snap, groupMembers)}</div>`;
+  }
+
   const validatorWithdrawals = withdrawals.filter(
     (w) => String(w.validatorIndex) === String(active.index),
   );
-  const existingGroups = getAllGroupNames(snap);
 
-  return `${groupBar}<div class="split-view">
-      <div class="card val-picker-card">
-        <div class="card-header">
-          <h2 class="card-title">Tracked (${validators.length})</h2>
-        </div>
-        <div class="val-list">
-          ${validators
-            .map(
-              (v) => `
-            <button type="button" class="val-card ${v.index === active.index ? "selected" : ""}" data-pick-val="${esc(v.index)}" aria-pressed="${v.index === active.index ? "true" : "false"}">
-              <div class="val-card-top">
-                <strong class="mono">#${esc(v.index)}</strong>
-                ${statusPill(v.status)}
-              </div>
-              ${v.group ? `<div class="card-sub" style="text-align:left;margin-top:2px">${esc(v.group)}</div>` : ""}
-              <div class="val-card-top val-card-meta mono">
-                <span>${fmtEth(v.balanceEth, 4)}</span>
-                <span>${v.effectivenessPct !== null ? `${v.effectivenessPct.toFixed(1)}%` : "—"}</span>
-              </div>
-            </button>`,
-            )
-            .join("")}
-        </div>
-      </div>
+  return `<div class="split-view vg-split">
+      ${picker}
 
       <div class="val-detail-stack">
         <div class="card">
@@ -1127,75 +2505,90 @@ function renderValidatorDetailRegion(snap) {
           </div>
 
           <div class="val-spark-section">
-            <div class="kpi-label val-spark-label">Balance Trajectory</div>
-            ${renderSparkline(
-              (active.balanceHistory || []).map((b) => ({ ts: b.ts, value: b.balanceGwei / 1e9 })),
-              { color: "#22c55e" },
-            )}
+            ${renderDailyRewards([active.index])}
           </div>
 
           <div class="val-meta">
             <div class="card-sub">Withdrawal address: <span class="mono">${esc(shortHex(active.withdrawalAddress, 12, 8))}</span></div>
             <div class="card-sub">Activation epoch: <span class="mono">${esc(active.activationEpoch || "—")}</span></div>
           </div>
-          <form class="val-group-editor" id="form-val-group" data-val-index="${esc(active.index)}" data-val-pubkey="${esc(active.pubkey || "")}">
-            <span class="card-sub">Group:</span>
-            <input type="text" id="input-val-group" list="val-group-options" maxlength="40" value="${esc(active.group || "")}" placeholder="e.g. Home NUC" />
-            <button class="btn btn-sm" type="submit">Save Group</button>
-            ${active.group ? `<button class="btn btn-sm btn-subtle" type="button" id="btn-clear-val-group">Clear</button>` : ""}
-          </form>
-          <datalist id="val-group-options">
-            ${existingGroups.map((g) => `<option value="${esc(g)}"></option>`).join("")}
-          </datalist>
         </div>
+
+        ${renderProposalsCard(
+          (snap.beacon?.proposals || []).filter((p) => String(p.validatorIndex) === String(active.index)),
+        )}
 
         <div class="card">
           <div class="card-header val-ledger-head">
-            <h2 class="card-title">Attestation Epoch Ledger</h2>
+            <div>
+              <h2 class="card-title">Attestation Epoch Ledger</h2>
+              <div class="card-sub">Retains up to 7 days of epoch rewards locally (newest first).</div>
+            </div>
             ${renderAttestationRibbon(active.attestations)}
           </div>
-          ${
-            (active.attestations || []).length
-              ? `<div class="table-wrap">
-                  <table>
-                    <thead>
-                      <tr><th>Epoch</th><th>Outcome</th><th>Source</th><th>Target</th><th>Head</th><th>Efficiency</th><th>Reward</th></tr>
-                    </thead>
-                    <tbody>
-                      ${[...active.attestations]
-                        .reverse()
-                        .slice(0, 16)
-                        .map(
-                          (a) => {
-                            const eff = computeEpochEfficiencyClient(a);
-                            const pillClass =
-                              a.status === "optimal"
-                                ? "green"
-                                : a.status === "suboptimal"
-                                  ? "amber"
-                                  : a.status === "leak"
-                                    ? "sky"
-                                    : a.status === "unknown"
-                                      ? ""
-                                      : "red";
-                            return `
-                        <tr>
-                          <td class="mono">${fmtNum(a.epoch)}</td>
-                          <td><span class="pill ${pillClass}">${esc(a.status)}</span></td>
-                          <td>${formatVoteMark(a.sourceHit)}</td>
-                          <td>${formatVoteMark(a.targetHit)}</td>
-                          <td>${formatVoteMark(a.headHit)}</td>
-                          <td class="mono">${eff !== null ? `${eff.toFixed(1)}%` : "—"}</td>
-                          <td class="mono">${fmtNum(a.rewardGwei)} Gwei</td>
-                        </tr>`;
-                          },
-                        )
-                        .join("")}
-                    </tbody>
-                  </table>
-                </div>`
-              : `<div class="card-sub">Waiting for completed epoch attestation rewards from your Beacon API.</div>`
-          }
+          ${(() => {
+            const ledger = getLedgerDisplayData(active);
+            const hasAny = ledger.totalAll > 0 || (active.attestations || []).length > 0;
+            if (!hasAny) {
+              return `<div class="card-sub">Waiting for completed epoch attestation rewards from your Beacon API.</div>`;
+            }
+            return `
+              <div class="ledger-controls">
+                <div class="group-chips" role="group" aria-label="Filter attestation ledger">
+                  <button type="button" class="group-chip ${state.ledgerFilter === "all" ? "active" : ""}" data-ledger-filter="all">All (${fmtNum(ledger.totalAll)})</button>
+                  <button type="button" class="group-chip ${state.ledgerFilter === "issues" ? "active" : ""}" data-ledger-filter="issues">Issues (${fmtNum(ledger.issuesCount)})</button>
+                  <button type="button" class="group-chip ${state.ledgerFilter === "missed" ? "active" : ""}" data-ledger-filter="missed">Missed (${fmtNum(ledger.missedCount)})</button>
+                </div>
+                <span class="card-sub mono">Showing ${fmtNum(ledger.records.length)} of ${fmtNum(ledger.total)}</span>
+              </div>
+              ${
+                ledger.records.length
+                  ? `<div class="table-wrap ledger-scroll">
+                      <table class="ledger-table">
+                        <thead>
+                          <tr><th>Epoch</th><th>Outcome</th><th>Source</th><th>Target</th><th>Head</th><th>Efficiency</th><th>Reward</th></tr>
+                        </thead>
+                        <tbody>
+                          ${ledger.records
+                            .map((a) => {
+                              const eff = computeEpochEfficiencyClient(a);
+                              const pillClass =
+                                a.status === "optimal"
+                                  ? "green"
+                                  : a.status === "suboptimal"
+                                    ? "amber"
+                                    : a.status === "leak"
+                                      ? "sky"
+                                      : a.status === "unknown"
+                                        ? ""
+                                        : "red";
+                              return `
+                            <tr>
+                              <td class="mono">${fmtNum(a.epoch)}</td>
+                              <td><span class="pill ${pillClass}">${esc(a.status)}</span></td>
+                              <td>${formatVoteMark(a.sourceHit)}</td>
+                              <td>${formatVoteMark(a.targetHit)}</td>
+                              <td>${formatVoteMark(a.headHit)}</td>
+                              <td class="mono">${eff !== null ? `${eff.toFixed(1)}%` : "—"}</td>
+                              <td class="mono">${fmtNum(a.rewardGwei)} Gwei</td>
+                            </tr>`;
+                            })
+                            .join("")}
+                        </tbody>
+                      </table>
+                    </div>`
+                  : `<div class="card-sub">${ledger.loading ? "Loading attestation history…" : "No epochs match this filter."}</div>`
+              }
+              ${
+                ledger.hasMore
+                  ? `<div class="ledger-footer">
+                      <button type="button" class="btn btn-sm" id="btn-ledger-more" data-val-index="${esc(active.index)}" ${ledger.loading ? "disabled" : ""}>
+                        ${ledger.loading ? "Loading…" : `Load older epochs (${fmtNum(ledger.total - ledger.records.length)} more)`}
+                      </button>
+                    </div>`
+                  : ""
+              }`;
+          })()}
         </div>
 
         ${renderWithdrawalsCard(validatorWithdrawals, {
@@ -1618,7 +3011,7 @@ function renderAlertsLive(snap) {
                 .map(
                   (a) => `
                 <div class="rule-row">
-                  <div>
+                  <div style="min-width:0">
                     <div style="display:flex;align-items:center;gap:8px;margin-bottom:3px;flex-wrap:wrap">
                       ${severityPill(a.severity)}
                       ${a.acknowledged ? `<span class="pill">Acknowledged</span>` : ""}
@@ -1628,7 +3021,7 @@ function renderAlertsLive(snap) {
                     <div class="card-sub">${esc(a.message)}</div>
                     ${a.pendingRetryChannels?.length && a.lastDeliveryError ? `<div class="card-sub" style="color:var(--amber);margin-top:3px">Delivery retry pending (${esc(a.lastDeliveryError)})</div>` : ""}
                   </div>
-                  <div class="card-sub mono">${fmtShortTime(a.triggeredAt)}</div>
+                  <div class="card-sub mono rule-time">${fmtShortTime(a.triggeredAt)}</div>
                 </div>`,
                 )
                 .join("")
@@ -1805,6 +3198,35 @@ function renderSetup(snap) {
 
     <section class="card">
       <div class="card-header">
+        <div>
+          <h2 class="card-title">Execution Client RPC (Optional, Read-Only)</h2>
+          <div class="card-sub">Adds tips &amp; MEV to block proposals. PocketWatch only ever calls <code>eth_chainId</code>, <code>eth_getBlockByNumber</code>, and <code>eth_getBlockReceipts</code>, and only for blocks your validators propose.</div>
+        </div>
+        <span id="exec-rpc-status">${settings.executionRpcConfigured ? `<span class="pill">Configured</span>` : `<span class="pill">Not connected</span>`}</span>
+      </div>
+      <form id="form-execution-rpc" class="form-row">
+        <div class="field">
+          <label>JSON-RPC URL (e.g. <code>http://100.64.0.10:8545</code>)${settings.executionRpcFromEnv ? " · set via EXECUTION_RPC_URL" : ""}</label>
+          <input type="url" id="input-execution-rpc" value="" placeholder="${esc(settings.executionRpcPreview || "http://100.64.0.10:8545")}" autocomplete="off" />
+        </div>
+        <div style="display:flex;align-items:flex-end;gap:8px">
+          <button class="btn btn-gold" type="submit">Save</button>
+          <button class="btn" type="button" id="btn-test-execution-rpc" ${settings.executionRpcConfigured ? "" : "disabled"}>Test</button>
+          ${settings.executionRpcConfigured && !settings.executionRpcFromEnv ? `<button class="btn btn-subtle" type="button" id="btn-clear-execution-rpc">Remove</button>` : ""}
+        </div>
+      </form>
+      <div class="exec-rpc-safety">
+        <div class="kpi-label" style="margin-bottom:6px">Keep it safe</div>
+        <ul class="card-sub">
+          <li>Enable only the <code>eth</code> API namespace (e.g. Geth <code>--http.api eth</code>, Nethermind <code>--JsonRpc.EnabledModules Eth</code>, Reth <code>--http.api eth</code>). Never <code>admin</code>, <code>debug</code>, <code>personal</code>, or <code>txpool</code>.</li>
+          <li>Bind it to your LAN, Tailscale, or Docker network and firewall it to the PocketWatch host. Never expose it to the internet.</li>
+          <li>Never use the Engine API (<code>8551</code>) or its JWT secret — PocketWatch refuses them.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
         <h2 class="card-title">Safe Read-Only Client Flags (Bind to Tailscale or LAN IP Only)</h2>
       </div>
       <div class="grid-2">
@@ -1846,33 +3268,101 @@ Host:       node_exporter --web.listen-address=&lt;IP&gt;:9100</div>
   `;
 }
 
-function scrollSelectedValidatorIntoView() {
-  const list = $("#val-detail-region .val-list");
-  const selected = list?.querySelector(".val-card.selected");
-  if (!list || !selected) return;
-  if (list.scrollWidth > list.clientWidth) {
-    selected.scrollIntoView({ block: "nearest", inline: "nearest" });
+async function testExecutionRpc() {
+  const el = $("#exec-rpc-status");
+  if (el) el.innerHTML = `<span class="pill">Testing…</span>`;
+  try {
+    const res = await api("/api/execution/status");
+    const html = !res.configured
+      ? `<span class="pill">Not connected</span>`
+      : res.ok
+        ? `<span class="pill green">Connected · chain ${esc(res.chainId)}</span>`
+        : `<span class="pill red" title="${esc(res.error || "")}">Error</span>`;
+    if ($("#exec-rpc-status")) $("#exec-rpc-status").innerHTML = html;
+    if (res.configured && !res.ok) showToast(`Execution RPC: ${res.error || "unreachable"}`);
+  } catch (err) {
+    if ($("#exec-rpc-status")) $("#exec-rpc-status").innerHTML = `<span class="pill red">Error</span>`;
+    showToast(err.message);
   }
 }
+
+function scrollSelectedValidatorIntoView() {
+  const scroller = $("#vg-scroll");
+  const selected = scroller?.querySelector(".vg-row.selected");
+  if (!scroller || !selected) return;
+  const box = scroller.getBoundingClientRect();
+  const row = selected.getBoundingClientRect();
+  // Leave room for the pinned group header at the top of the list.
+  if (row.top < box.top + 40 || row.bottom > box.bottom) {
+    scroller.scrollTop += row.top - box.top - box.height / 2 + row.height / 2;
+  }
+}
+
+const VG_FOCUSABLE_IDS = ["vg-search", "vg-picker-input", "vg-rename-input", "vg-new-name"];
+let vgRerendering = false;
 
 function updateValidatorsInPlace(snap) {
   const pillsEl = $("#val-watchlist-pills");
   const detailEl = $("#val-detail-region");
   if (!pillsEl || !detailEl) return false;
+
+  const addGroupDatalist = $("#val-add-group-options");
+  if (addGroupDatalist) {
+    addGroupDatalist.innerHTML = getAllGroupNames(snap)
+      .map((g) => `<option value="${esc(g)}"></option>`)
+      .join("");
+  }
+
   pillsEl.innerHTML = renderValidatorWatchlistPills(snap);
-  const editingGroup =
-    detailEl.contains(document.activeElement) && document.activeElement?.id === "input-val-group";
-  if (!editingGroup) {
-    const prevList = detailEl.querySelector(".val-list");
-    const prevScrollLeft = prevList ? prevList.scrollLeft : 0;
+
+  // Preserve focus/caret in grouping inputs and scroll positions across re-renders.
+  const focused = document.activeElement;
+  const focusId = detailEl.contains(focused) && VG_FOCUSABLE_IDS.includes(focused?.id) ? focused.id : null;
+  const selStart = focusId ? focused.selectionStart : null;
+  const selEnd = focusId ? focused.selectionEnd : null;
+  const prevListScrollTop = detailEl.querySelector("#vg-scroll")?.scrollTop || 0;
+  const prevLedgerScrollTop = detailEl.querySelector(".ledger-scroll")?.scrollTop || 0;
+
+  vgRerendering = true;
+  try {
     detailEl.innerHTML = renderValidatorDetailRegion(snap);
-    const nextList = detailEl.querySelector(".val-list");
-    if (nextList && prevScrollLeft > 0) {
-      nextList.scrollLeft = prevScrollLeft;
+  } finally {
+    vgRerendering = false;
+  }
+  applyValidatorGroupingDomState(detailEl);
+
+  const nextList = detailEl.querySelector("#vg-scroll");
+  if (nextList && prevListScrollTop > 0) nextList.scrollTop = prevListScrollTop;
+  const nextLedger = detailEl.querySelector(".ledger-scroll");
+  if (nextLedger && prevLedgerScrollTop > 0) nextLedger.scrollTop = prevLedgerScrollTop;
+  if (focusId) {
+    const el = document.getElementById(focusId);
+    if (el) {
+      el.focus({ preventScroll: true });
+      if (selStart !== null) el.setSelectionRange?.(selStart, selEnd);
     }
   }
+
   bindValidatorDynamicHandlers();
+  maybeLoadActiveValidatorLedger(snap);
   return true;
+}
+
+function maybeLoadActiveValidatorLedger(snap) {
+  if (state.view !== "validators") return;
+  const allValidators = snap?.beacon?.validators || [];
+  const groupMembers = getSelectedGroupMembers(allValidators);
+  if (groupMembers) {
+    ensureDailyRewards(groupMembers.map((v) => v.index));
+    return;
+  }
+  const active = getActiveValidator(allValidators);
+  if (!active) return;
+  ensureDailyRewards([active.index]);
+  const key = getLedgerKey(active.index, state.ledgerFilter);
+  if (state.ledgerCache.key !== key) {
+    fetchLedgerPage(active.index, { reset: true });
+  }
 }
 
 function updateAlertsInPlace(snap) {
@@ -1937,7 +3427,11 @@ function render() {
   main.dataset.renderedView = state.view;
   bindViewHandlers();
   formDrafts.restoreWithin(main);
-  if (state.view === "validators") scrollSelectedValidatorIntoView();
+  if (state.view === "validators") {
+    applyValidatorGroupingDomState($("#val-detail-region"));
+    scrollSelectedValidatorIntoView();
+    maybeLoadActiveValidatorLedger(state.snapshot);
+  }
 }
 
 function setView(view) {
@@ -1960,58 +3454,42 @@ function bindGroupFilterHandlers(scope = document) {
 
 function bindValidatorDynamicHandlers() {
   const detailRegion = $("#val-detail-region");
-  if (detailRegion) bindGroupFilterHandlers(detailRegion);
+  if (detailRegion) {
+    bindValidatorGroupingHandlers(detailRegion);
+    detailRegion.querySelectorAll("[data-nav]").forEach((btn) => {
+      btn.addEventListener("click", () => setView(btn.dataset.nav));
+    });
+  }
 
-  $$("#val-detail-region [data-pick-val]").forEach((btn) => {
+  $$("#val-detail-region [data-ledger-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.selectedValidator = btn.dataset.pickVal;
+      const nextFilter = btn.dataset.ledgerFilter || "all";
+      if (state.ledgerFilter === nextFilter) return;
+      state.ledgerFilter = nextFilter;
       render();
-      scrollSelectedValidatorIntoView();
     });
   });
 
-  const saveGroup = async (index, pubkey, nextGroup) => {
-    try {
-      if (state.sampleMode) {
-        const v = (state.snapshot?.beacon?.validators || []).find((x) => String(x.index) === String(index));
-        if (v) v.group = nextGroup;
-        render();
-        showToast(nextGroup ? `Assigned to group "${nextGroup}"` : "Group cleared");
-        return;
-      }
-      const res = await api(`/api/validators/${encodeURIComponent(index)}/group`, {
-        method: "PUT",
-        body: JSON.stringify({ group: nextGroup, pubkey }),
-      });
-      if (state.snapshot?.settings && res.validatorGroups) {
-        state.snapshot.settings.validatorGroups = res.validatorGroups;
-      }
-      const v = (state.snapshot?.beacon?.validators || []).find((x) => String(x.index) === String(index));
-      if (v) v.group = res.group || "";
-      render();
-      showToast(res.group ? `Assigned to group "${res.group}"` : "Group cleared");
-    } catch (err) {
-      showToast(err.message);
-    }
-  };
-
-  $("#form-val-group")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const form = e.currentTarget;
-    const input = $("#input-val-group");
-    await saveGroup(form.dataset.valIndex, form.dataset.valPubkey || "", input.value.trim());
-  });
-
-  $("#btn-clear-val-group")?.addEventListener("click", async () => {
-    const form = $("#form-val-group");
-    if (!form) return;
-    await saveGroup(form.dataset.valIndex, form.dataset.valPubkey || "", "");
+  $("#btn-ledger-more")?.addEventListener("click", (e) => {
+    const idx = e.currentTarget.dataset.valIndex;
+    if (idx) fetchLedgerPage(idx, { reset: false });
   });
 
   $$("#val-watchlist-pills [data-remove-val]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const id = btn.dataset.removeVal;
       try {
-        const res = await api(`/api/validators/${encodeURIComponent(btn.dataset.removeVal)}`, {
+        if (state.sampleMode) {
+          if (state.snapshot?.beacon?.validators) {
+            state.snapshot.beacon.validators = state.snapshot.beacon.validators.filter(
+              (v) => String(v.index) !== String(id),
+            );
+          }
+          render();
+          showToast("Validator removed (sample)");
+          return;
+        }
+        const res = await api(`/api/validators/${encodeURIComponent(id)}`, {
           method: "DELETE",
         });
         if (state.snapshot?.settings && Array.isArray(res.validators)) {
@@ -2088,6 +3566,7 @@ function bindViewHandlers() {
   $$("[data-select-val]").forEach((row) => {
     row.addEventListener("click", () => {
       state.selectedValidator = row.dataset.selectVal;
+      valUi.groupKey = null;
       setView("validators");
     });
   });
@@ -2161,6 +3640,51 @@ function bindViewHandlers() {
         );
       }
       await loadSnapshot(true);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("#form-execution-rpc")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("#input-execution-rpc");
+    const value = input.value.trim();
+    if (!value) {
+      showToast("Enter the execution client's JSON-RPC URL");
+      return;
+    }
+    try {
+      const updated = await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ executionRpcUrl: value }),
+      });
+      input.value = "";
+      formDrafts.clearForm("form-execution-rpc");
+      rewardsCache.clear();
+      if (state.snapshot) state.snapshot.settings = { ...state.snapshot.settings, ...updated };
+      showToast("Execution RPC saved");
+      $("#main-content").dataset.renderedView = "";
+      render();
+      testExecutionRpc();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("#btn-test-execution-rpc")?.addEventListener("click", testExecutionRpc);
+
+  $("#btn-clear-execution-rpc")?.addEventListener("click", async () => {
+    try {
+      const updated = await api("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ executionRpcUrl: "" }),
+      });
+      formDrafts.clearForm("form-execution-rpc");
+      rewardsCache.clear();
+      if (state.snapshot) state.snapshot.settings = { ...state.snapshot.settings, ...updated };
+      showToast("Execution RPC removed");
+      $("#main-content").dataset.renderedView = "";
+      render();
     } catch (err) {
       showToast(err.message);
     }
@@ -2375,6 +3899,10 @@ $$(".nav-item[data-view], .mobile-tab[data-view]").forEach((el) => {
 function setSampleMode(enabled) {
   state.sampleMode = Boolean(enabled);
   state.selectedValidator = null;
+  state.selectedGroup = "all";
+  resetValidatorGroupingUi();
+  rewardsCache.clear();
+  state.ledgerCache.key = null;
   const toggle = $("#toggle-sample");
   if (toggle) toggle.checked = state.sampleMode;
   loadSnapshot();

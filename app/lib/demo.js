@@ -5,6 +5,17 @@ import {
   DEFAULT_CHAIN_SPEC,
 } from "./beacon.js";
 
+// Sample-only reward figures for the sample snapshot's proposed block (482910).
+export const SAMPLE_PROPOSAL_REWARD = {
+  clRewardGwei: 35_210_000,
+  elRewardGwei: 61_840_000,
+  elKind: "mev-boost",
+  builder: "beaverbuild.org",
+  blockNumber: 21_400_118,
+  feeRecipient: "0x95222290dd7278aa3ddd389cc1e1d165cc4bafe5",
+  paidTo: "0x71c7656ec7ab88b098defb751b7401b5f6d8976f",
+};
+
 // Deterministic sample dataset used ONLY when the user toggles Sample Preview mode.
 export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
   const clock = computeClockPosition();
@@ -60,6 +71,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
       effectivenessPct: 99.2,
       consecutiveMisses: 0,
       attestations: makeAttestations([], [14]),
+      attestationHistoryCount: 160,
       balanceHistory: makeBalances(32.0391, 0.00012),
       delta24hEth: 0.0027,
       delta7dEth: 0.0189,
@@ -84,6 +96,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
       effectivenessPct: 95.3,
       consecutiveMisses: 0,
       attestations: makeAttestations([9], [4, 21]),
+      attestationHistoryCount: 160,
       balanceHistory: makeBalances(32.0167, 0.00011),
       delta24hEth: 0.0025,
       delta7dEth: 0.0174,
@@ -108,6 +121,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
       effectivenessPct: 100.0,
       consecutiveMisses: 0,
       attestations: makeAttestations([], []),
+      attestationHistoryCount: 160,
       balanceHistory: makeBalances(64.1788, 0.00023),
       delta24hEth: 0.0054,
       delta7dEth: 0.0378,
@@ -169,6 +183,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
         estimatedSlot: ns.estimatedSlot,
         validatorsAhead: ns.validatorsAhead,
         sweepableExcessEth: ns.sweepableExcessEth,
+        estimatedPayoutEth: ns.estimatedPayoutEth,
       };
     }
   }
@@ -235,6 +250,7 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
           validatorIndex: "482910",
           status: "proposed",
           timestamp: new Date(now - 1420 * 12 * 1000).toISOString(),
+          ...SAMPLE_PROPOSAL_REWARD,
         },
       ],
       withdrawals: [

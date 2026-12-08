@@ -90,6 +90,18 @@ export function parseChainSpec(rawSpec = {}) {
   };
 }
 
+/** Pull the execution block reference out of a /eth/v2/beacon/blocks response. */
+export function extractExecutionBlockInfo(blk) {
+  const payload = blk?.data?.message?.body?.execution_payload;
+  const blockNumber = Number(payload?.block_number);
+  if (!payload || !Number.isFinite(blockNumber) || blockNumber <= 0) return {};
+  return {
+    blockNumber,
+    blockHash: String(payload.block_hash || "").toLowerCase(),
+    feeRecipient: String(payload.fee_recipient || "").toLowerCase(),
+  };
+}
+
 async function fetchBeacon(url, { method = "GET", body = null, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -737,6 +749,47 @@ export function computeSweepArcEstimate({
   };
 }
 
+function estimateValidatorRewardPerEpochGwei(validator, spec = DEFAULT_CHAIN_SPEC) {
+  const slotsPerEpoch = positiveInt(spec?.slotsPerEpoch, DEFAULT_CHAIN_SPEC.slotsPerEpoch);
+  const secondsPerSlot = positiveInt(spec?.secondsPerSlot, DEFAULT_CHAIN_SPEC.secondsPerSlot);
+  const epochSeconds = slotsPerEpoch * secondsPerSlot;
+
+  const atts = Array.isArray(validator?.attestations) ? validator.attestations : [];
+  const scored = atts.filter(
+    (a) =>
+      a &&
+      (a.status === "optimal" || a.status === "suboptimal" || a.status === "missed") &&
+      Number.isFinite(Number(a.rewardGwei)),
+  );
+  if (scored.length > 0) {
+    const avg = scored.reduce((sum, a) => sum + Number(a.rewardGwei), 0) / scored.length;
+    if (avg > 0) return avg;
+  }
+  const withIdeal = atts.filter(
+    (a) => a && Number.isFinite(Number(a.idealRewardGwei)) && Number(a.idealRewardGwei) > 0,
+  );
+  if (withIdeal.length > 0) {
+    return withIdeal.reduce((sum, a) => sum + Number(a.idealRewardGwei), 0) / withIdeal.length;
+  }
+
+  if (Number.isFinite(validator?.delta7dEth) && validator.delta7dEth > 0) {
+    return (validator.delta7dEth * 1e9) / ((7 * 86400) / epochSeconds);
+  }
+  if (Number.isFinite(validator?.delta24hEth) && validator.delta24hEth > 0) {
+    return (validator.delta24hEth * 1e9) / (86400 / epochSeconds);
+  }
+
+  const effGwei = Number(
+    validator?.effectiveBalanceGwei ?? Math.round((validator?.effectiveBalanceEth || 0) * 1e9),
+  );
+  if (Number.isFinite(validator?.estimatedAprPct) && validator.estimatedAprPct > 0 && effGwei > 0) {
+    const annualGwei = effGwei * (validator.estimatedAprPct / 100);
+    return annualGwei / ((365 * 86400) / epochSeconds);
+  }
+
+  return null;
+}
+
 export function estimateValidatorNextSweep({
   validator,
   sweepContext = null,
@@ -762,6 +815,7 @@ export function estimateValidatorNextSweep({
       indexDistance: null,
       progressPct: null,
       sweepableExcessEth: 0,
+      estimatedPayoutEth: null,
       cycleDurationSeconds: baseCycleSeconds,
       confidence: null,
     };
@@ -789,6 +843,7 @@ export function estimateValidatorNextSweep({
       indexDistance: null,
       progressPct: null,
       sweepableExcessEth: eligibility.sweepableExcessGwei / 1e9,
+      estimatedPayoutEth: null,
       cycleDurationSeconds: baseCycleSeconds,
       confidence: null,
     };
@@ -818,6 +873,7 @@ export function estimateValidatorNextSweep({
       indexDistance: null,
       progressPct: null,
       sweepableExcessEth: eligibility.sweepableExcessGwei / 1e9,
+      estimatedPayoutEth: null,
       cycleDurationSeconds: baseCycleSeconds,
       confidence: null,
     };
@@ -853,6 +909,32 @@ export function estimateValidatorNextSweep({
     ? Math.max(0, Math.round((etaTimestampMs - nowMs) / 1000))
     : remainingSlots * secondsPerSlot;
 
+  const estimatedEpoch = Math.floor(estimatedSlot / slotsPerEpoch);
+  const status = String(validator?.status || "").toLowerCase();
+  const rewardPerEpochGwei = estimateValidatorRewardPerEpochGwei(validator, spec);
+  let estimatedPayoutEth = null;
+
+  if (effectiveKind === "full") {
+    if (status === "active_exiting" || status === "active_slashed") {
+      const exitEpoch = parseFiniteEpoch(validator?.exitEpoch);
+      const earningEpochs =
+        exitEpoch !== null
+          ? Math.max(0, Math.min(estimatedEpoch, exitEpoch) - currentEpoch)
+          : Math.max(0, etaSeconds / (slotsPerEpoch * secondsPerSlot));
+      const extraGwei =
+        rewardPerEpochGwei !== null ? Math.max(0, rewardPerEpochGwei * earningEpochs) : 0;
+      estimatedPayoutEth = (effectiveExcessGwei + extraGwei) / 1e9;
+    } else {
+      // Exited / withdrawal_possible validators no longer accrue attestation rewards.
+      estimatedPayoutEth = effectiveExcessGwei / 1e9;
+    }
+  } else if (status === "pending_initialized" || status === "pending_queued") {
+    estimatedPayoutEth = effectiveExcessGwei / 1e9;
+  } else if (rewardPerEpochGwei !== null) {
+    const remainingEpochs = Math.max(0, etaSeconds / (slotsPerEpoch * secondsPerSlot));
+    estimatedPayoutEth = (effectiveExcessGwei + rewardPerEpochGwei * remainingEpochs) / 1e9;
+  }
+
   return {
     eligible: true,
     kind: effectiveKind,
@@ -860,21 +942,24 @@ export function estimateValidatorNextSweep({
     etaSeconds,
     etaTimestamp: new Date(etaTimestampMs).toISOString(),
     estimatedSlot,
-    estimatedEpoch: Math.floor(estimatedSlot / slotsPerEpoch),
+    estimatedEpoch,
     validatorsAhead: Math.max(0, Math.round(arc.sweepableAhead)),
     indexDistance: arc.indexDistance,
     progressPct: arc.progressPct,
     sweepableExcessEth: effectiveExcessGwei / 1e9,
+    estimatedPayoutEth,
     cycleDurationSeconds: arc.cycleDurationSeconds,
     confidence: sweepContext.confidence || "medium",
   };
 }
 
-export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
+export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution = null } = {}) {
   let cachedBaseUrl = null;
   let cachedGenesisTime = null;
   let cachedSpec = null;
   let lastRewardsPollKey = null;
+  let lastSyncRewardSlot = null;
+  let lastExecutionRpcUrl = null;
   let lastObservedHeadSlot = null;
   let lastDutyEpoch = null;
   let cachedSweepCursor = null;
@@ -890,6 +975,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
       cachedGenesisTime = null;
       cachedSpec = null;
       lastRewardsPollKey = null;
+      lastSyncRewardSlot = null;
       lastObservedHeadSlot = null;
       lastDutyEpoch = null;
       cachedSweepCursor = null;
@@ -1152,6 +1238,87 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
       }),
     );
     return responses.flatMap((res) => res?.data || []);
+  }
+
+  // Fill in rewards for proposed blocks: exact consensus reward from the Beacon API, plus
+  // execution-layer tips/MEV from the optional read-only execution RPC. Work per poll is
+  // bounded and failures back off exponentially so a flaky node is never hammered.
+  async function enrichProposalRewards(baseUrl, scannedBlockSlots = new Set()) {
+    const proposals = store.getState().history.proposals || [];
+    const now = Date.now();
+    const backoff = (attempts) => now + 60_000 * 2 ** Math.min(attempts, 6);
+    const due = (nextAt) => !nextAt || now >= nextAt;
+
+    const elUrl = execution?.isConfigured?.() ? store.getEffectiveExecutionRpcUrl?.() || "configured" : "";
+    if (elUrl !== lastExecutionRpcUrl) {
+      // URL changed (or was just added): retry anything that previously failed.
+      for (const p of proposals) {
+        delete p.elAttempts;
+        delete p.elNextTryAt;
+        delete p.elError;
+      }
+      lastExecutionRpcUrl = elUrl;
+    }
+
+    let beaconBudget = 3;
+    for (const p of proposals) {
+      if (beaconBudget <= 0) break;
+      if (p.status !== "proposed") continue;
+      const needsCl = p.clRewardGwei === undefined && (p.clAttempts || 0) < 8 && due(p.clNextTryAt);
+      const needsBlock =
+        Boolean(elUrl) &&
+        !p.blockNumber &&
+        !scannedBlockSlots.has(p.slot) &&
+        (p.blockAttempts || 0) < 8 &&
+        due(p.blockNextTryAt);
+      if (!needsCl && !needsBlock) continue;
+      beaconBudget -= 1;
+      const patch = { slot: p.slot, validatorIndex: p.validatorIndex };
+      if (needsCl) {
+        try {
+          const res = await fetchImpl(`${baseUrl}/eth/v1/beacon/rewards/blocks/${p.slot}`);
+          const total = Number(res?.data?.total);
+          if (!Number.isFinite(total)) throw new Error("No block reward data");
+          patch.clRewardGwei = total;
+        } catch {
+          patch.clAttempts = (p.clAttempts || 0) + 1;
+          patch.clNextTryAt = backoff(patch.clAttempts);
+        }
+      }
+      if (needsBlock) {
+        try {
+          const info = extractExecutionBlockInfo(await fetchImpl(`${baseUrl}/eth/v2/beacon/blocks/${p.slot}`));
+          if (!info.blockNumber) throw new Error("No execution payload");
+          Object.assign(patch, info);
+        } catch {
+          patch.blockAttempts = (p.blockAttempts || 0) + 1;
+          patch.blockNextTryAt = backoff(patch.blockAttempts);
+        }
+      }
+      store.recordProposal(patch);
+    }
+
+    if (!elUrl) return;
+    let elBudget = 2;
+    for (const p of store.getState().history.proposals || []) {
+      if (elBudget <= 0) break;
+      if (p.status !== "proposed" || !p.blockNumber || p.elRewardGwei !== undefined) continue;
+      if ((p.elAttempts || 0) >= 8 || !due(p.elNextTryAt)) continue;
+      elBudget -= 1;
+      try {
+        const reward = await execution.getProposalExecutionReward(p.blockNumber, { expectedHash: p.blockHash });
+        store.recordProposal({ slot: p.slot, validatorIndex: p.validatorIndex, ...reward, elError: undefined });
+      } catch (err) {
+        const attempts = (p.elAttempts || 0) + 1;
+        store.recordProposal({
+          slot: p.slot,
+          validatorIndex: p.validatorIndex,
+          elAttempts: attempts,
+          elNextTryAt: backoff(attempts),
+          elError: String(err?.message || "Execution RPC error").slice(0, 160),
+        });
+      }
+    }
   }
 
   async function collectSnapshot() {
@@ -1421,12 +1588,14 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
           }
 
           let status = existing?.status || "scheduled";
+          let blockInfo = {};
           if (duty.slot <= headSlot) {
             scannedBlockSlots.add(duty.slot);
             try {
               const blk = await fetchImpl(`${baseUrl}/eth/v2/beacon/blocks/${duty.slot}`);
               if (blk?.data) {
                 status = "proposed";
+                blockInfo = extractExecutionBlockInfo(blk);
                 recordBlockWithdrawals(blk, duty.slot);
               } else if (duty.slot < headSlot) {
                 status = "missed";
@@ -1445,12 +1614,46 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
             epoch: duty.epoch,
             validatorIndex: duty.validatorIndex,
             status,
+            ...blockInfo,
             timestamp: new Date(
               (effectiveGenesis + duty.slot * spec.secondsPerSlot) * 1000,
             ).toISOString(),
           });
         }
         lastDutyEpoch = currentEpoch;
+
+        await enrichProposalRewards(baseUrl, scannedBlockSlots);
+
+        // Exact sync committee rewards, only while a watched validator is on the committee.
+        // Process up to headSlot - 1 (a little behind head to avoid reorged slots).
+        if (watchedInCommittee.length > 0 && headSlot > 1) {
+          const lastSlot = headSlot - 1;
+          const fromSlot =
+            lastSyncRewardSlot !== null && lastSyncRewardSlot < lastSlot
+              ? Math.max(lastSyncRewardSlot + 1, lastSlot - 7)
+              : lastSlot;
+          for (let slot = fromSlot; slot <= lastSlot; slot += 1) {
+            try {
+              const res = await fetchImpl(`${baseUrl}/eth/v1/beacon/rewards/sync_committee/${slot}`, {
+                method: "POST",
+                body: watchedInCommittee,
+              });
+              for (const row of res?.data || []) {
+                store.recordSyncReward(
+                  String(row.validator_index),
+                  Math.floor(slot / spec.slotsPerEpoch),
+                  Number(row.reward),
+                  slot,
+                );
+              }
+            } catch {
+              // Missed slot (404) or client without the rewards endpoint — skip.
+            }
+          }
+          lastSyncRewardSlot = lastSlot;
+        } else {
+          lastSyncRewardSlot = null;
+        }
 
         // If a watched validator balance dropped (typical automatic sweep), scan recent slots
         // to capture the exact on-chain withdrawal even when another validator proposed the block.
@@ -1620,6 +1823,10 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
             effectivenessPct,
             consecutiveMisses,
             attestations: recentAtt,
+            attestationHistoryCount:
+              typeof store.getAttestationHistoryCount === "function"
+                ? store.getAttestationHistoryCount(idx)
+                : attHistory.length,
             balanceHistory: balHistory.slice(-48),
             delta24hEth: rewardStats.delta24hGwei !== null ? rewardStats.delta24hGwei / 1e9 : null,
             delta7dEth: rewardStats.delta7dGwei !== null ? rewardStats.delta7dGwei / 1e9 : null,
@@ -1652,6 +1859,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon } = {}) {
               estimatedSlot: ns.estimatedSlot,
               validatorsAhead: ns.validatorsAhead,
               sweepableExcessEth: ns.sweepableExcessEth,
+              estimatedPayoutEth: ns.estimatedPayoutEth,
             };
           }
         }

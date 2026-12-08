@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createStore, normalizeValidatorId, maskSecret } from "../app/lib/store.js";
+import { createStore, normalizeValidatorId, maskSecret, aggregateDailyRewards } from "../app/lib/store.js";
 import {
   classifyWithdrawalPrefix,
   extractWithdrawalAddress,
@@ -2225,6 +2225,34 @@ test("withdrawal sweep cursor extraction and validator eligibility handle 0x01, 
   assert.equal(exitedEst.eligible, true);
   assert.equal(exitedEst.kind, "full");
   assert.ok(exitedEst.estimatedEpoch >= 300500);
+  // Exited validator no longer earns rewards -> estimated payout equals current full balance
+  assert.equal(exitedEst.estimatedPayoutEth, 32.05);
+
+  // Freshly-swept active 0x01 validator (0.0001 ETH accrued, ~4.4 days to sweep) projects
+  // full future attestation earnings onto estimatedPayoutEth instead of only 0.0001 ETH.
+  const freshlySweptEst = estimateValidatorNextSweep({
+    validator: {
+      index: "499000",
+      status: "active_ongoing",
+      balanceGwei: 32_000_100_000,
+      effectiveBalanceGwei: 32_000_000_000,
+      withdrawalType: { code: "0x01" },
+      attestations: [
+        { epoch: 299997, status: "optimal", rewardGwei: 11_000, idealRewardGwei: 11_000 },
+        { epoch: 299998, status: "optimal", rewardGwei: 11_000, idealRewardGwei: 11_000 },
+      ],
+    },
+    sweepContext,
+    currentEpoch: 300000,
+    headSlot: 9_600_000,
+    genesisTime: 1606824023,
+  });
+  assert.equal(freshlySweptEst.eligible, true);
+  assert.equal(freshlySweptEst.sweepableExcessEth, 0.0001);
+  assert.ok(
+    freshlySweptEst.estimatedPayoutEth > 0.01,
+    `expected projected payout > 0.01 ETH, got ${freshlySweptEst.estimatedPayoutEth}`,
+  );
 });
 
 test("Beacon client probes registry density, tracks head sweep cursor, and estimates next sweep end-to-end", async () => {
@@ -2500,5 +2528,217 @@ test("Beacon client falls back to single-ID binary search when node rejects out-
     assert.equal(v840.nextSweep.eligible, true);
     assert.equal(v1446.nextSweep.eligible, true);
     assert.ok(v1446.nextSweep.etaSeconds < v840.nextSweep.etaSeconds);
+  });
+});
+
+test("bulk validator grouping and 7-day attestation archive work across store reloads and HTTP API", async () => {
+  await withTempDir(async (dir) => {
+    const app = createApp({
+      dataDir: dir,
+      pollIntervalMs: 0,
+      env: { VALIDATOR_INDICES: "100, 200, 300, 400" },
+    });
+
+    // Bulk-assign multiple validators to a group via PUT /api/validators/group
+    const bulkAssign = await invokeApp(app, {
+      method: "PUT",
+      url: "/api/validators/group",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ validators: ["100", "200", "300"], group: "Home NUC" }),
+    });
+    assert.equal(bulkAssign.status, 200);
+    assert.deepEqual(bulkAssign.json().updated, ["100", "200", "300"]);
+    assert.equal(bulkAssign.json().group, "Home NUC");
+    assert.equal(bulkAssign.json().validatorGroups["100"], "Home NUC");
+    assert.equal(bulkAssign.json().validatorGroups["300"], "Home NUC");
+    assert.equal(bulkAssign.json().validatorGroups["400"], undefined);
+
+    // Bulk-clear group on a subset
+    const bulkClear = await invokeApp(app, {
+      method: "PUT",
+      url: "/api/validators/group",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ validators: ["200", "300"], group: "" }),
+    });
+    assert.equal(bulkClear.status, 200);
+    assert.equal(bulkClear.json().validatorGroups["100"], "Home NUC");
+    assert.equal(bulkClear.json().validatorGroups["200"], undefined);
+    assert.equal(bulkClear.json().validatorGroups["300"], undefined);
+
+    // Record 120 attestation epochs (> 64 state.json cap, well within 7-day 1,600 epoch archive)
+    for (let i = 0; i < 120; i += 1) {
+      const status = i % 30 === 0 ? "missed" : i % 15 === 0 ? "suboptimal" : "optimal";
+      app.store.recordAttestationEpoch("100", {
+        epoch: 400_000 + i,
+        status,
+        sourceHit: status !== "missed",
+        targetHit: status !== "missed",
+        headHit: status === "optimal",
+        rewardGwei: status === "missed" ? -10_000 : status === "suboptimal" ? 8_000 : 12_000,
+        idealRewardGwei: 12_000,
+        efficiencyPct: status === "missed" ? 0 : status === "suboptimal" ? 66.7 : 100,
+      });
+    }
+    app.store.save();
+
+    // state.json keeps compact 64-epoch tail while per-validator archive retains all 120 epochs
+    assert.equal(app.store.getState().history.attestations["100"].length, 64);
+
+    // Reload from disk in a fresh app instance to confirm persistence
+    const reloaded = createApp({ dataDir: dir, pollIntervalMs: 0 });
+    assert.equal(reloaded.store.getState().validatorGroups["100"], "Home NUC");
+
+    const page1 = await invokeApp(reloaded, {
+      url: "/api/validators/100/attestations?limit=50&offset=0&filter=all",
+    });
+    assert.equal(page1.status, 200);
+    const p1 = page1.json();
+    assert.equal(p1.totalAll, 120);
+    assert.equal(p1.total, 120);
+    assert.equal(p1.records.length, 50);
+    assert.equal(p1.hasMore, true);
+    assert.equal(p1.records[0].epoch, 400_119);
+    assert.equal(p1.missedCount, 4);
+    assert.equal(p1.issuesCount, 8);
+
+    // Second page returns older epochs beyond the 64-epoch state.json window
+    const page2 = await invokeApp(reloaded, {
+      url: "/api/validators/100/attestations?limit=100&offset=50&filter=all",
+    });
+    assert.equal(page2.status, 200);
+    const p2 = page2.json();
+    assert.equal(p2.records.length, 70);
+    assert.equal(p2.hasMore, false);
+    assert.equal(p2.records[p2.records.length - 1].epoch, 400_000);
+
+    // Filter=missed returns only the 4 missed epochs
+    const missedRes = await invokeApp(reloaded, {
+      url: "/api/validators/100/attestations?filter=missed",
+    });
+    assert.equal(missedRes.status, 200);
+    assert.equal(missedRes.json().records.length, 4);
+    assert.ok(missedRes.json().records.every((r) => r.status === "missed"));
+
+    // Sample endpoint also serves paginated attestation history
+    const sampleRes = await invokeApp(reloaded, {
+      url: "/api/validators/619402/attestations?sample=1&limit=50&filter=issues",
+    });
+    assert.equal(sampleRes.status, 200);
+    assert.ok(sampleRes.json().totalAll === 160);
+    assert.ok(sampleRes.json().records.every((r) => r.status !== "optimal"));
+  });
+});
+
+test("daily attestation rewards aggregate per local day for validators and groups", async () => {
+  await withTempDir(async (dir) => {
+    const app = createApp({
+      dataDir: dir,
+      pollIntervalMs: 0,
+      env: { VALIDATOR_INDICES: "100, 200" },
+    });
+
+    // Anchor "now" to a fixed time so epochs map to known days.
+    const genesisTime = 1606824023;
+    const secondsPerEpoch = 384;
+    const nowMs = Date.UTC(2026, 11, 8, 12, 0, 0); // 2026-12-08 12:00 UTC
+    const nowEpoch = Math.floor((nowMs / 1000 - genesisTime) / secondsPerEpoch);
+    const epochsPerDay = 86400 / secondsPerEpoch; // 225
+
+    // Validator 100: two full days of epochs; one missed epoch today.
+    for (let i = 0; i < epochsPerDay + 10; i += 1) {
+      const epoch = nowEpoch - i;
+      const missed = i === 3;
+      app.store.recordAttestationEpoch("100", {
+        epoch,
+        status: missed ? "missed" : "optimal",
+        rewardGwei: missed ? -10_000 : 12_000,
+        idealRewardGwei: 12_000,
+      });
+    }
+    // Validator 200: a few epochs today only.
+    for (let i = 0; i < 5; i += 1) {
+      app.store.recordAttestationEpoch("200", {
+        epoch: nowEpoch - i,
+        status: i === 0 ? "suboptimal" : "optimal",
+        rewardGwei: i === 0 ? 8_000 : 12_000,
+        idealRewardGwei: 12_000,
+      });
+    }
+
+    const options = { genesisTime, secondsPerEpoch, tzOffsetMinutes: 0, days: 7, nowMs };
+    const single = app.store.getDailyAttestationRewards(["100"], options);
+    assert.equal(single.length, 7);
+    assert.equal(single[6].date, "2026-12-08");
+    assert.equal(single[0].date, "2026-12-02");
+    const totalEpochs = single.reduce((a, d) => a + d.epochs, 0);
+    assert.equal(totalEpochs, epochsPerDay + 10);
+    assert.equal(single.reduce((a, d) => a + d.missed, 0), 1);
+    assert.equal(single[6].missed, 1);
+
+    const group = app.store.getDailyAttestationRewards(["100", "200", "bogus"], options);
+    assert.equal(group[6].epochs, single[6].epochs + 5);
+    assert.equal(group[6].suboptimal, 1);
+    assert.equal(group[6].rewardGwei, single[6].rewardGwei + 4 * 12_000 + 8_000);
+
+    // Local timezone shifts day boundaries (UTC+13 => -780 minutes offset).
+    const nz = aggregateDailyRewards([[{ epoch: nowEpoch, rewardGwei: 1, idealRewardGwei: 1 }]], {
+      ...options,
+      tzOffsetMinutes: -780,
+    });
+    assert.equal(nz[6].date, "2026-12-09");
+    assert.equal(nz[6].epochs, 1);
+
+    // Exact sync committee and proposal rewards are bucketed by day; tips & MEV tracked separately.
+    const dayStart = Date.UTC(2026, 11, 8);
+    const hour = 3_600_000;
+    const withExtras = aggregateDailyRewards([[]], options, {
+      syncByValidator: [[{ epoch: nowEpoch, rewardGwei: 30_000 }, { epoch: nowEpoch - epochsPerDay, rewardGwei: 20_000 }]],
+      proposals: [
+        { status: "proposed", timestamp: new Date(dayStart + 3 * hour).toISOString(), clRewardGwei: 40_000_000, elRewardGwei: 55_000_000 },
+        { status: "proposed", timestamp: new Date(dayStart + 4 * hour).toISOString(), clRewardGwei: 10_000_000 },
+        { status: "missed", timestamp: new Date(dayStart + 5 * hour).toISOString() },
+        { status: "proposed", timestamp: "not-a-date", clRewardGwei: 1 },
+      ],
+    });
+    assert.equal(withExtras[6].syncGwei, 30_000);
+    assert.equal(withExtras[5].syncGwei, 20_000);
+    assert.equal(withExtras[6].proposals, 2);
+    assert.equal(withExtras[6].proposalGwei, 50_000_000);
+    assert.equal(withExtras[6].elGwei, 55_000_000);
+    assert.equal(withExtras[6].proposalsMissingEl, 1);
+
+    // Store wires sync rewards (accumulated per epoch) and proposals into the daily view.
+    app.store.recordSyncReward("100", nowEpoch, 1_000);
+    app.store.recordSyncReward("100", nowEpoch, 500);
+    app.store.recordProposal({
+      slot: 1,
+      epoch: nowEpoch,
+      validatorIndex: "100",
+      status: "proposed",
+      timestamp: new Date(dayStart + 1 * hour).toISOString(),
+      clRewardGwei: 33_000_000,
+    });
+    const viaStore = app.store.getDailyAttestationRewards(["100"], options);
+    assert.equal(viaStore[6].syncGwei, 1_500);
+    assert.equal(viaStore[6].proposalGwei, 33_000_000);
+
+    // HTTP endpoint validates input and returns 7 daily buckets.
+    const ok = await invokeApp(app, { url: "/api/validators/rewards/daily?ids=100,200&days=7&tz=0" });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json().validators, 2);
+    assert.equal(ok.json().days.length, 7);
+
+    const bad = await invokeApp(app, { url: "/api/validators/rewards/daily?ids=100,abc" });
+    assert.equal(bad.status, 400);
+    const empty = await invokeApp(app, { url: "/api/validators/rewards/daily" });
+    assert.equal(empty.status, 400);
+
+    // Sample mode produces a full week with some missed attestations for 619402.
+    const sample = await invokeApp(app, { url: "/api/validators/rewards/daily?ids=482910,619402&sample=1&tz=-780" });
+    assert.equal(sample.status, 200);
+    const sampleDays = sample.json().days;
+    assert.equal(sampleDays.length, 7);
+    assert.ok(sampleDays.slice(0, 6).every((d) => d.epochs > 0));
+    assert.ok(sampleDays.some((d) => d.missed > 0));
   });
 });

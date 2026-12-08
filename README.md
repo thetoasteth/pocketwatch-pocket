@@ -54,6 +54,7 @@ PocketWatch is designed strictly for **read-only observability**:
 | `VC_METRICS_URL` | plain | No | *(skipped)* | `http://100.64.0.10:5064/metrics` |
 | `NODE_EXPORTER_URL` | plain | No | *(skipped)* | `http://100.64.0.10:9100/metrics` |
 | `MEV_BOOST_METRICS_URL` | plain | No | *(skipped)* | `http://100.64.0.10:18551/metrics` |
+| `EXECUTION_RPC_URL` | secret | No | *(editable in UI)* | `http://100.64.0.10:8545` |
 | `SCRAPE_INTERVAL` | plain | No | `15s` | `15s` |
 | `NODE_LABEL` | plain | No | `local-validator` | `home-nuc-1` |
 | `ALERT_WEBHOOK_URL` | secret | No | *(editable in UI)* | `https://discord.com/api/webhooks/...` |
@@ -91,6 +92,14 @@ Replace `<NODE_IP>` with your validator's **Tailscale IP** (e.g. `100.64.0.10`) 
 
 - **`node_exporter` (`NODE_EXPORTER_URL`):** `--web.listen-address=<NODE_IP>:9100` → `http://<NODE_IP>:9100/metrics`
 - **MEV-Boost (`MEV_BOOST_METRICS_URL`):** expose metrics on `<NODE_IP>` (e.g. `http://<NODE_IP>:18551/metrics`)
+
+### Optional Execution RPC for Tips & MEV (`EXECUTION_RPC_URL`)
+
+Block proposal consensus rewards and sync committee rewards come from the Beacon API automatically. To also show the execution-layer income of each proposed block (priority fees for locally built blocks, or the builder payment for MEV-Boost blocks), point PocketWatch at your execution client's **read-only** JSON-RPC:
+
+- Enable only the `eth` namespace (Geth/Reth `--http.api eth`, Nethermind `--JsonRpc.EnabledModules Eth`, Besu `--rpc-http-api=ETH`) and bind it to `<NODE_IP>` on your LAN/Tailscale network, firewalled to the PocketWatch host.
+- PocketWatch only calls `eth_chainId`, `eth_getBlockByNumber`, and `eth_getBlockReceipts` (falling back to `eth_getTransactionReceipt`), and only for blocks your validators propose.
+- Never use the Engine API (`8551`) or its JWT secret — PocketWatch rejects them.
 
 ## Mobile & Remote Access via Tailscale Serve
 

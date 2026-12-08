@@ -4,12 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createStore } from "./lib/store.js";
+import { createStore, aggregateDailyRewards } from "./lib/store.js";
 import { createPrometheusClient, createEmptyPrometheusSnapshot } from "./lib/prometheus.js";
 import { createBeaconClient, computeClockPosition } from "./lib/beacon.js";
+import { createExecutionClient } from "./lib/execution.js";
 import { createAlertManager, createHeartbeatMonitor } from "./lib/alerts.js";
 import { createReleaseChecker } from "./lib/releases.js";
-import { buildSampleSnapshot } from "./lib/demo.js";
+import { buildSampleSnapshot, SAMPLE_PROPOSAL_REWARD } from "./lib/demo.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -50,6 +51,67 @@ function isSameOriginMutation(req) {
     }
   }
   return true;
+}
+
+// Deterministic sample attestation records (newest first) used ONLY in Sample Preview mode.
+export function buildSampleAttestationRecords(rawId, baseEpoch, total = 160) {
+  const all = [];
+  for (let i = 0; i < total; i += 1) {
+    const epoch = baseEpoch - i - 2;
+    const missed =
+      rawId === "619402" && (i === 9 || i === 54 || i === 112 || (i >= 160 && i % 211 === 37));
+    const late =
+      (rawId === "482910" && (i === 14 || i === 71 || (i >= 160 && i % 173 === 29))) ||
+      (rawId === "619402" && (i === 4 || i === 21 || i === 88 || (i >= 160 && i % 97 === 13)));
+    all.push({
+      epoch,
+      status: missed ? "missed" : late ? "suboptimal" : "optimal",
+      sourceHit: !missed,
+      targetHit: !missed,
+      headHit: !missed && !late,
+      idealRewardGwei: 15420,
+      efficiencyPct: missed ? 0 : late ? 74.1 : 100,
+      rewardGwei: missed ? -11400 : late ? 11420 : 15420,
+    });
+  }
+  return all;
+}
+
+// Sample Preview only: synthesize sync committee rewards and one priced block proposal for
+// 482910, matching the sample snapshot's sync duty and proposal.
+function addSampleConsensusEarnings(days, ids, nowMs = Date.now()) {
+  const DAY = 86_400_000;
+  const hasSyncValidator = ids.includes("482910");
+  days.forEach((d, i) => {
+    const covered = Math.max(0, Math.min(DAY, nowMs - d.startMs));
+    if (hasSyncValidator && i >= days.length - 2) d.syncGwei += Math.round(84_000_000 * (covered / DAY));
+    if (hasSyncValidator && i === days.length - 1) {
+      d.proposals += 1;
+      d.proposalGwei += SAMPLE_PROPOSAL_REWARD.clRewardGwei;
+      d.elGwei += SAMPLE_PROPOSAL_REWARD.elRewardGwei;
+    }
+  });
+  return days;
+}
+
+
+function parseDailyRewardsQuery(searchParams) {
+  const ids = [
+    ...new Set(
+      String(searchParams.get("ids") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  ];
+  if (!ids.length) throw Object.assign(new Error("Provide one or more validator indices"), { statusCode: 400 });
+  if (ids.length > 1000) throw Object.assign(new Error("Too many validators (max 1000)"), { statusCode: 400 });
+  if (!ids.every((id) => /^\d{1,12}$/.test(id))) {
+    throw Object.assign(new Error("Validator indices must be numeric"), { statusCode: 400 });
+  }
+  const days = Math.min(7, Math.max(1, Math.floor(Number(searchParams.get("days") || 7)) || 7));
+  const tz = Math.min(840, Math.max(-840, Math.round(Number(searchParams.get("tz") || 0)) || 0));
+  return { ids, days, tz };
 }
 
 async function readJsonBody(req) {
@@ -175,6 +237,7 @@ export function createApp({
   pollIntervalMs = Number(process.env.POLL_INTERVAL_MS || 15000),
   env = process.env,
   fetchImpl,
+  executionFetchImpl,
   prometheusFetchImpl,
   fetchReleaseImpl,
   httpRequestImpl = http.request,
@@ -184,7 +247,11 @@ export function createApp({
     baseUrl: prometheusUrl,
     ...(prometheusFetchImpl ? { fetchImpl: prometheusFetchImpl } : {}),
   });
-  const beacon = createBeaconClient({ store, ...(fetchImpl ? { fetchImpl } : {}) });
+  const execution = createExecutionClient({
+    getUrl: () => store.getEffectiveExecutionRpcUrl(),
+    ...(executionFetchImpl ? { fetchImpl: executionFetchImpl } : {}),
+  });
+  const beacon = createBeaconClient({ store, execution, ...(fetchImpl ? { fetchImpl } : {}) });
   const alertManager = createAlertManager({
     store,
     nodeLabel,
@@ -340,6 +407,99 @@ export function createApp({
         return;
       }
 
+      if (req.method === "GET" && pathname === "/api/execution/status") {
+        if (!execution.isConfigured()) {
+          sendJson(res, 200, { configured: false, ok: false });
+          return;
+        }
+        try {
+          const chainId = await execution.getChainId();
+          const beaconChainId = latestSnapshot.beacon?.connected
+            ? Number(latestSnapshot.beacon?.clock?.depositChainId) || null
+            : null;
+          const mismatch = beaconChainId !== null && Number.isFinite(chainId) && chainId !== beaconChainId;
+          sendJson(res, 200, {
+            configured: true,
+            ok: !mismatch,
+            chainId,
+            error: mismatch ? `Execution RPC is on chain ${chainId} but the beacon node is on chain ${beaconChainId}` : null,
+          });
+        } catch (err) {
+          sendJson(res, 200, { configured: true, ok: false, error: String(err?.message || err).slice(0, 200) });
+        }
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/validators/rewards/daily") {
+        const { ids, days, tz } = parseDailyRewardsQuery(url.searchParams);
+        const useSample = url.searchParams.get("sample") === "1";
+        const clock = useSample
+          ? computeClockPosition()
+          : latestSnapshot.beacon?.clock || computeClockPosition();
+        const options = {
+          genesisTime: clock.genesisTime,
+          secondsPerEpoch: (Number(clock.secondsPerSlot) || 12) * (Number(clock.slotsPerEpoch) || 32),
+          tzOffsetMinutes: tz,
+          days,
+        };
+        const daysOut = useSample
+          ? addSampleConsensusEarnings(
+              aggregateDailyRewards(
+                ids.map((id) => buildSampleAttestationRecords(id, clock.epoch, 1600)),
+                options,
+              ),
+              ids,
+            )
+          : store.getDailyAttestationRewards(ids, options);
+        sendJson(res, 200, { validators: ids.length, days: daysOut });
+        return;
+      }
+
+      if (req.method === "GET" && /^\/api\/validators\/[^/]+\/attestations$/.test(pathname)) {
+        const rawId = decodeURIComponent(
+          pathname.slice("/api/validators/".length, -"/attestations".length),
+        ).trim();
+        if (!/^\d{1,12}$/.test(rawId)) {
+          sendJson(res, 400, { error: "Validator index must be numeric" });
+          return;
+        }
+        const limit = Number(url.searchParams.get("limit") || 50);
+        const offset = Number(url.searchParams.get("offset") || 0);
+        const filter = url.searchParams.get("filter") || "all";
+        if (url.searchParams.get("sample") === "1") {
+          const sampleSnap = buildSampleSnapshot({ nodeLabel });
+          const all = buildSampleAttestationRecords(rawId, sampleSnap.beacon.clock.epoch, 160);
+          const normFilter = filter === "missed" || filter === "issues" ? filter : "all";
+          const issuesCount = all.filter((r) => r.status === "missed" || r.status === "suboptimal").length;
+          const missedCount = all.filter((r) => r.status === "missed").length;
+          const filtered =
+            normFilter === "missed"
+              ? all.filter((r) => r.status === "missed")
+              : normFilter === "issues"
+                ? all.filter((r) => r.status === "missed" || r.status === "suboptimal")
+                : all;
+          const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || 50)));
+          const safeOffset = Math.max(0, Math.floor(offset || 0));
+          const records = filtered.slice(safeOffset, safeOffset + safeLimit);
+          sendJson(res, 200, {
+            validatorIndex: rawId,
+            filter: normFilter,
+            total: filtered.length,
+            totalAll: all.length,
+            issuesCount,
+            missedCount,
+            offset: safeOffset,
+            limit: safeLimit,
+            hasMore: safeOffset + records.length < filtered.length,
+            retentionEpochs: 1600,
+            records,
+          });
+          return;
+        }
+        sendJson(res, 200, store.getAttestationHistory(rawId, { limit, offset, filter }));
+        return;
+      }
+
       // Guard all state-changing API routes against CSRF / cross-origin writes
       if (pathname.startsWith("/api/") && req.method !== "GET" && req.method !== "HEAD") {
         if (!isSameOriginMutation(req)) {
@@ -373,6 +533,26 @@ export function createApp({
           added: result.added,
           skipped: result.skipped,
         });
+        return;
+      }
+
+      if (req.method === "PUT" && pathname === "/api/validators/group") {
+        const body = await readJsonBody(req);
+        const result = store.setValidatorsGroup(body.validators, body.group ?? "", {
+          aliasesById: body.aliases && typeof body.aliases === "object" ? body.aliases : {},
+        });
+        const updatedSet = new Set(result.updated.map((id) => String(id).toLowerCase()));
+        if (Array.isArray(latestSnapshot.beacon?.validators)) {
+          for (const v of latestSnapshot.beacon.validators) {
+            if (
+              updatedSet.has(String(v.index).toLowerCase()) ||
+              (v.pubkey && updatedSet.has(v.pubkey.toLowerCase()))
+            ) {
+              v.group = result.group;
+            }
+          }
+        }
+        sendJson(res, 200, result);
         return;
       }
 

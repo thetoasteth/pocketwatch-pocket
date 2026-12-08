@@ -16,6 +16,7 @@ services:
       GRAFANA_URL: "http://grafana:3000"
       NODE_LABEL: "${NODE_LABEL:-local-validator}"
       BEACON_API_URL: "${BEACON_API_URL:-}"
+      EXECUTION_RPC_URL: "${EXECUTION_RPC_URL:-}"
       VALIDATOR_INDICES: "${VALIDATOR_INDICES:-}"
       ALERT_WEBHOOK_URL: "${ALERT_WEBHOOK_URL:-}"
       NTFY_URL: "${NTFY_URL:-}"

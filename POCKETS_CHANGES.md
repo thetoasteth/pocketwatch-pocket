@@ -39,3 +39,7 @@ lines added since the last Update as that version's summary.
 - Detect consensus client versions from Prometheus metrics when Beacon API is unset and refresh GitHub release checks hourly with ETag caching
 - Estimate next automatic withdrawal sweep timing per validator from live Beacon sweep cursor and sampled registry density
 - Support Prysm strict validator probes, non-blocking sweep sampling, and clearer missing-Beacon-API guidance on Validators tab
+- Project estimated ETH payout at next withdrawal sweep from validator reward rate and make Attestation Epoch Ledger scrollable with 7-day local history and filters
+- Redesign validator grouping with a collapsible sidebar, Select mode, drag-and-drop, and combined group and All Validators stats
+- Replace balance trajectory with a 7-day Daily Rewards chart (attestations, sync committee, proposals, and tips & MEV), highlighted Block Proposals card, and optional read-only Execution Client RPC
+- Fix Active Alerts timestamp wrapping, slashed validator status pill precedence, and layout stability across validator selections

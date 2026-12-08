@@ -55,6 +55,10 @@ runtimeVariables:
     kind: plain
     required: false
     purpose: Optional MEV-Boost read-only Prometheus metrics URL (e.g. http://<node-ip>:18551/metrics).
+  - name: EXECUTION_RPC_URL
+    kind: secret
+    required: false
+    purpose: Optional read-only execution client JSON-RPC URL (e.g. http://<node-ip>:8545, eth namespace only) used to price tips and MEV on blocks your validators propose. Never the Engine API (8551).
   - name: SCRAPE_INTERVAL
     kind: plain
     required: false
