@@ -1037,7 +1037,7 @@ function renderGroupDetail(snap, members) {
             <div class="card-sub mono">Effective: ${fmtNum(sum("effectiveBalanceEth"))} ${esc(sym)}</div>
           </div>
           <div class="val-kpi">
-            <div class="kpi-label">Avg Attestation Efficiency</div>
+            <div class="kpi-label">Avg Efficiency</div>
             <div class="kpi-value val-kpi-value">${avgEff !== null ? `${avgEff.toFixed(1)}%` : "—"}</div>
             <div class="card-sub mono">Lowest: ${minEff !== null ? `${minEff.toFixed(1)}%` : "—"}</div>
           </div>
@@ -1049,7 +1049,7 @@ function renderGroupDetail(snap, members) {
           <div class="val-kpi">
             <div class="kpi-label">Next Sweep</div>
             <div class="kpi-value val-kpi-value">${sweeps.length ? esc(fmtSweepEta(sweeps[0])) : "—"}</div>
-            <div class="card-sub mono">${sweeps.length ? `${sweeps.length} upcoming${payout > 0 ? ` · ~${esc(fmtEth(payout, 4))}` : ""}` : "No sweep estimate yet"}</div>
+            <div class="card-sub mono">${sweeps.length ? `${sweeps.length} due${payout > 0 ? ` · ~${esc(fmtEth(payout, 4)).replace(/ (?=[^ ]+$)/, "\u00a0")}` : ""}` : "No sweep estimate yet"}</div>
           </div>
         </div>
 
@@ -2492,9 +2492,9 @@ function renderValidatorDetailRegion(snap) {
               <div class="card-sub mono">Effective: ${fmtNum(active.effectiveBalanceEth)} ${esc(getCurrencySymbol())}</div>
             </div>
             <div class="val-kpi">
-              <div class="kpi-label">Attestation Efficiency (32 ep)</div>
+              <div class="kpi-label">Efficiency (32 ep)</div>
               <div class="kpi-value val-kpi-value">${active.effectivenessPct !== null ? `${active.effectivenessPct.toFixed(1)}%` : "—"}</div>
-              <div class="card-sub mono">Consecutive misses: ${active.consecutiveMisses}</div>
+              <div class="card-sub mono">Missed streak: ${active.consecutiveMisses}</div>
             </div>
             <div class="val-kpi val-kpi-delta">
               <div class="kpi-label">24h / 7d Delta</div>

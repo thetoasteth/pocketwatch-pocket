@@ -2013,8 +2013,13 @@ tr.clickable:hover td {
   min-width: 0;
 }
 
+.val-kpi .kpi-label {
+  white-space: nowrap;
+}
+
 .val-kpi-value {
-  font-size: 20px;
+  font-size: clamp(16px, 1.45vw, 20px);
+  white-space: nowrap;
 }
 
 .val-spark-section {
