@@ -1,6 +1,7 @@
 # Keep container build contexts minimal and free of secrets or local artifacts.
 .git
 .github
+.agents
 .env
 .env.*
 credentials.json

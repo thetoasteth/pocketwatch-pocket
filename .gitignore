@@ -12,3 +12,6 @@ credentials.json
 *.key
 *.p12
 *.pfx
+
+# Local AI agent rules/notes
+.agents/
