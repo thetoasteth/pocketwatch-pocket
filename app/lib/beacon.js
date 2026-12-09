@@ -19,10 +19,27 @@ const MAINNET_GENESIS_TIME = 1606824023;
 const DEFAULT_TIMEOUT_MS = 8000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_BLOCK_PROPOSAL_RATE = 0.99;
-const SWEEP_CURSOR_REFRESH_MS = 2 * 60 * 1000;
+const SWEEP_CURSOR_REFRESH_MS = 60 * 1000;
+const SWEEP_CURSOR_APPROACHING_REFRESH_MS = 15 * 1000;
 const REGISTRY_PROBE_TTL_MS = 6 * 3600 * 1000;
 const REGISTRY_PROBE_RETRY_MS = 15 * 60 * 1000;
 const REGISTRY_PROBE_WAIT_MS = 2500;
+const GLOBAL_REGISTRY_SAMPLE_TARGET = 320;
+const GLOBAL_DENSITY_BINS = 16;
+const LOCAL_ARC_MAX_DISTANCE = 65_536;
+const LOCAL_ARC_EXACT_MAX_DISTANCE = 240;
+const LOCAL_ARC_SAMPLE_TARGET = 120;
+const LOCAL_ARC_SAMPLE_TTL_MS = 2 * 60 * 1000;
+const LOCAL_ARC_EXACT_TTL_MS = 5 * 60 * 1000;
+const LOCAL_ARC_RETRY_MS = 15 * 1000;
+const LOCAL_ARC_MAX_VALIDATORS = 3;
+const LOCAL_ARC_WAIT_MS = 1500;
+const SWEEP_PAYLOAD_OBS_TTL_MS = 30 * 60 * 1000;
+const SWEEP_PAYLOAD_OBS_MAX = 12;
+const CURSOR_HISTORY_TTL_MS = 60 * 60 * 1000;
+const CURSOR_HISTORY_MAX = 16;
+const NEAR_HORIZON_BLOCKS = 600;
+const SWEEP_APPROACHING_ETA_SECONDS = 30 * 60;
 const COARSE_REGISTRY_PROBES = [
   0, 16, 64, 256, 1024, 4096, 16384, 65536, 150000, 300000, 500000, 750000,
   1000000, 1250000, 1500000, 1750000, 2000000, 2250000, 2500000, 3000000,
@@ -384,9 +401,33 @@ function parseFiniteEpoch(raw) {
   return Number.isInteger(n) && n >= 0 && n < 1e12 ? n : null;
 }
 
+function circularForwardDistance(fromIdx, toIdx, totalValidators) {
+  if (
+    !Number.isFinite(fromIdx) ||
+    !Number.isFinite(toIdx) ||
+    !Number.isFinite(totalValidators) ||
+    totalValidators <= 0
+  ) {
+    return null;
+  }
+  const effectiveTotal = Math.max(
+    Math.round(totalValidators),
+    Math.floor(fromIdx) + 1,
+    Math.floor(toIdx) + 1,
+  );
+  let dist = toIdx - fromIdx;
+  if (dist <= 0) dist += effectiveTotal;
+  return dist;
+}
+
 export function extractSweepCursorFromWithdrawals(
   withdrawals = [],
-  { totalValidators = null, maxValidatorsPerSweep = DEFAULT_CHAIN_SPEC.maxValidatorsPerWithdrawalsSweep } = {},
+  {
+    totalValidators = null,
+    maxValidatorsPerSweep = DEFAULT_CHAIN_SPEC.maxValidatorsPerWithdrawalsSweep,
+    maxWithdrawalsPerPayload = DEFAULT_CHAIN_SPEC.maxWithdrawalsPerPayload,
+    maxPendingPartials = DEFAULT_CHAIN_SPEC.maxPendingPartialsPerWithdrawalsSweep,
+  } = {},
 ) {
   if (!Array.isArray(withdrawals) || withdrawals.length === 0) return null;
   const indices = withdrawals
@@ -423,11 +464,21 @@ export function extractSweepCursorFromWithdrawals(
     tailStart = i;
   }
 
+  const sweepCount = indices.length - tailStart;
+  const pendingPartialCount = tailStart;
+  const isFullPayload = indices.length >= maxWithdrawalsPerPayload;
+  // A single trailing withdrawal in a non-full payload with <= maxPendingPartials total entries
+  // can be an EIP-7002 pending partial withdrawal when the automatic sweep scanned 16,384 empty slots.
+  const ambiguous = sweepCount === 1 && !isFullPayload && indices.length <= maxPendingPartials;
+
   return {
     validatorIndex: lastIdx,
     firstSweepIndex: indices[tailStart],
-    sweepCount: indices.length - tailStart,
+    sweepCount,
+    pendingPartialCount,
     totalWithdrawals: indices.length,
+    isFullPayload,
+    ambiguous,
     indexSpan: totalSpan,
   };
 }
@@ -663,12 +714,34 @@ export function computeSweepCycleSeconds({
   };
 }
 
+function integrateDensityBinsRange(densityBins, totalSpan, rangeStart, rangeEnd, maxW, maxScan) {
+  let sweepable = 0;
+  let blocks = 0;
+  const binCount = densityBins.length;
+  const binWidth = totalSpan / binCount;
+  for (let b = 0; b < binCount; b += 1) {
+    const bStart = b * binWidth;
+    const bEnd = (b + 1) * binWidth;
+    const overlap = intervalOverlap(bStart, bEnd, rangeStart, rangeEnd);
+    if (overlap > 0) {
+      const r = Math.max(0, Math.min(1, Number(densityBins[b]) || 0));
+      const expectedSweepable = overlap * r;
+      sweepable += expectedSweepable;
+      blocks += Math.max(expectedSweepable / maxW, overlap / maxScan);
+    }
+  }
+  return { sweepable, blocks };
+}
+
 export function computeSweepArcEstimate({
   cursorIndex,
   targetIndex,
   totalValidators,
   densityBins = null,
   sweepableRatio = null,
+  localArc = null,
+  effectiveSweepPerBlock = null,
+  observedIndicesPerSlot = null,
   spec = DEFAULT_CHAIN_SPEC,
   proposalRate = DEFAULT_BLOCK_PROPOSAL_RATE,
 } = {}) {
@@ -686,6 +759,15 @@ export function computeSweepArcEstimate({
   if (indexDistance <= 0) indexDistance += effectiveTotal;
 
   const maxW = positiveInt(spec?.maxWithdrawalsPerPayload, DEFAULT_CHAIN_SPEC.maxWithdrawalsPerPayload);
+  const maxPending = positiveInt(
+    spec?.maxPendingPartialsPerWithdrawalsSweep,
+    DEFAULT_CHAIN_SPEC.maxPendingPartialsPerWithdrawalsSweep,
+  );
+  const minSweepW = Math.max(1, maxW - maxPending);
+  const nearMaxW =
+    Number.isFinite(effectiveSweepPerBlock) && effectiveSweepPerBlock > 0
+      ? Math.max(minSweepW, Math.min(maxW, effectiveSweepPerBlock))
+      : maxW;
   const maxScan = positiveInt(
     spec?.maxValidatorsPerWithdrawalsSweep,
     DEFAULT_CHAIN_SPEC.maxValidatorsPerWithdrawalsSweep,
@@ -702,8 +784,10 @@ export function computeSweepArcEstimate({
         ];
 
   let sweepableAhead = 0;
-  let blocksAhead = 0;
+  let blocksNominal = 0;
+  let blocksAtObserved = 0;
   let cycleBlocks = 0;
+  let precision = "global";
 
   if (Array.isArray(densityBins) && densityBins.length > 0) {
     const binCount = densityBins.length;
@@ -721,14 +805,80 @@ export function computeSweepArcEstimate({
       if (overlap > 0) {
         const expectedSweepable = overlap * r;
         sweepableAhead += expectedSweepable;
-        blocksAhead += Math.max(expectedSweepable / maxW, overlap / maxScan);
+        blocksNominal += Math.max(expectedSweepable / maxW, overlap / maxScan);
+        blocksAtObserved += Math.max(expectedSweepable / nearMaxW, overlap / maxScan);
       }
     }
   } else {
     const r = Math.max(0, Math.min(1, Number.isFinite(sweepableRatio) ? sweepableRatio : 1));
     sweepableAhead = indexDistance * r;
-    blocksAhead = Math.max(sweepableAhead / maxW, indexDistance / maxScan);
+    blocksNominal = Math.max(sweepableAhead / maxW, indexDistance / maxScan);
+    blocksAtObserved = Math.max(sweepableAhead / nearMaxW, indexDistance / maxScan);
     cycleBlocks = Math.max((effectiveTotal * r) / maxW, effectiveTotal / maxScan);
+  }
+
+  let blocksAhead = blocksNominal;
+  if (nearMaxW < maxW && blocksNominal > 0) {
+    // Apply observed EIP-7002 pending-partial throughput reduction to the near-term horizon (~2h),
+    // smoothly returning to nominal capacity for multi-day horizons.
+    const nearPortion = Math.min(blocksNominal, NEAR_HORIZON_BLOCKS);
+    const farPortion = Math.max(0, blocksNominal - NEAR_HORIZON_BLOCKS);
+    const slowFactor = blocksAtObserved / blocksNominal;
+    blocksAhead = nearPortion * slowFactor + farPortion;
+  }
+
+  // Override with exact or local near-field arc measurement when available for approaching validators.
+  if (localArc && typeof localArc === "object") {
+    if (localArc.exact === true && Number.isFinite(localArc.sweepableAhead)) {
+      const exactCount = Math.max(0, Math.round(localArc.sweepableAhead));
+      sweepableAhead = exactCount;
+      // Target validator is the (exactCount + 1)-th sweepable validator ahead of cursorIndex.
+      blocksAhead = Math.max(Math.ceil((exactCount + 1) / nearMaxW), indexDistance / maxScan);
+      precision = "exact";
+    } else if (Array.isArray(localArc.densityBins) && localArc.densityBins.length > 0) {
+      const totalSpan = Math.max(
+        indexDistance,
+        Number.isFinite(localArc.probeIndexDistance) ? localArc.probeIndexDistance : indexDistance,
+      );
+      const startOff = Math.max(0, totalSpan - indexDistance);
+      const localNom = integrateDensityBinsRange(
+        localArc.densityBins,
+        totalSpan,
+        startOff,
+        totalSpan,
+        maxW,
+        maxScan,
+      );
+      const localObs = integrateDensityBinsRange(
+        localArc.densityBins,
+        totalSpan,
+        startOff,
+        totalSpan,
+        nearMaxW,
+        maxScan,
+      );
+      sweepableAhead = localNom.sweepable;
+      if (nearMaxW < maxW && localNom.blocks > 0) {
+        const nearPortion = Math.min(localNom.blocks, NEAR_HORIZON_BLOCKS);
+        const farPortion = Math.max(0, localNom.blocks - NEAR_HORIZON_BLOCKS);
+        blocksAhead = nearPortion * (localObs.blocks / localNom.blocks) + farPortion;
+      } else {
+        blocksAhead = localNom.blocks;
+      }
+      precision = "local";
+    }
+  } else if (
+    indexDistance <= maxScan &&
+    Number.isFinite(observedIndicesPerSlot) &&
+    observedIndicesPerSlot > 0
+  ) {
+    // Fallback safeguard when a validator is close and local sampling hasn't completed yet:
+    // if coarse global bins predict far fewer slots than the live cursor velocity, trust live pace.
+    const velocityBlocks = (indexDistance / observedIndicesPerSlot) * effRate;
+    if (velocityBlocks > blocksAhead * 1.5 && velocityBlocks >= 2) {
+      blocksAhead = velocityBlocks;
+      precision = "velocity";
+    }
   }
 
   const slotsFromCursor = Math.max(1, Math.round(blocksAhead / effRate));
@@ -746,6 +896,7 @@ export function computeSweepArcEstimate({
     cycleSlots,
     cycleDurationSeconds: cycleSlots * secondsPerSlot,
     progressPct,
+    precision,
   };
 }
 
@@ -851,12 +1002,19 @@ export function estimateValidatorNextSweep({
 
   const secondsPerSlot = positiveInt(spec?.secondsPerSlot, DEFAULT_CHAIN_SPEC.secondsPerSlot);
   const slotsPerEpoch = positiveInt(spec?.slotsPerEpoch, DEFAULT_CHAIN_SPEC.slotsPerEpoch);
+  const localArc =
+    sweepContext.localArcs && typeof sweepContext.localArcs === "object"
+      ? sweepContext.localArcs[String(targetIndex)] || null
+      : null;
   const arc = computeSweepArcEstimate({
     cursorIndex: sweepContext.cursorValidatorIndex,
     targetIndex,
     totalValidators: sweepContext.totalValidators,
     densityBins: sweepContext.densityBins,
     sweepableRatio: sweepContext.sweepableRatio,
+    localArc,
+    effectiveSweepPerBlock: sweepContext.effectiveSweepPerBlock ?? null,
+    observedIndicesPerSlot: sweepContext.observedIndicesPerSlot ?? null,
     spec,
   });
 
@@ -876,10 +1034,15 @@ export function estimateValidatorNextSweep({
       estimatedPayoutEth: null,
       cycleDurationSeconds: baseCycleSeconds,
       confidence: null,
+      precision: null,
     };
   }
 
   let estimatedSlot = sweepContext.cursorSlot + arc.slotsFromCursor;
+  // A validator that is still eligible at headSlot cannot be swept in the past.
+  if (Number.isInteger(headSlot) && headSlot > 0 && estimatedSlot <= headSlot) {
+    estimatedSlot = headSlot + 1;
+  }
   let effectiveKind = eligibility.kind;
   let effectiveReason = eligibility.reason;
   let effectiveExcessGwei = eligibility.sweepableExcessGwei;
@@ -949,7 +1112,8 @@ export function estimateValidatorNextSweep({
     sweepableExcessEth: effectiveExcessGwei / 1e9,
     estimatedPayoutEth,
     cycleDurationSeconds: arc.cycleDurationSeconds,
-    confidence: sweepContext.confidence || "medium",
+    confidence: arc.precision === "exact" || arc.precision === "local" ? "high" : sweepContext.confidence || "medium",
+    precision: arc.precision || "global",
   };
 }
 
@@ -967,6 +1131,13 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
   let cachedRegistryProfile = null;
   let lastRegistryProbeAttemptMs = 0;
   let registryProbeInFlight = null;
+  let recentSweepPayloadObs = [];
+  let cursorHistory = [];
+  let lastNextWatchedEtaSeconds = null;
+  let lastNextWatchedSlot = null;
+  const localArcCache = new Map();
+  const localArcInFlight = new Map();
+  const localArcLastAttemptMs = new Map();
   const lastObservedBalanceByIndex = new Map();
 
   function resetCachesForUrl(baseUrl) {
@@ -983,8 +1154,46 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
       cachedRegistryProfile = null;
       lastRegistryProbeAttemptMs = 0;
       registryProbeInFlight = null;
+      recentSweepPayloadObs = [];
+      cursorHistory = [];
+      lastNextWatchedEtaSeconds = null;
+      lastNextWatchedSlot = null;
+      localArcCache.clear();
+      localArcInFlight.clear();
+      localArcLastAttemptMs.clear();
       lastObservedBalanceByIndex.clear();
     }
+  }
+
+  async function probeValidatorBatches(baseUrl, ids, concurrency = 4) {
+    const unique = [...new Set(ids.filter((n) => Number.isInteger(n) && n >= 0))].sort(
+      (a, b) => a - b,
+    );
+    if (unique.length === 0) return { valid: true, items: [] };
+    const batches = [];
+    for (let i = 0; i < unique.length; i += 40) {
+      batches.push(unique.slice(i, i + 40));
+    }
+    const results = new Array(batches.length);
+    let nextIdx = 0;
+    let failed = false;
+    const workerCount = Math.min(Math.max(1, concurrency), batches.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!failed) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= batches.length) break;
+        const res = await probeValidatorBatch(baseUrl, batches[idx]);
+        if (!res.valid) {
+          failed = true;
+          return;
+        }
+        results[idx] = res;
+      }
+    });
+    await Promise.all(workers);
+    if (failed) return { valid: false, items: [] };
+    return { valid: true, items: results.flatMap((r) => r?.items || []) };
   }
 
   async function probeValidatorBatch(baseUrl, ids) {
@@ -1159,25 +1368,17 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
     // Beacon nodes like Prysm never reject any sampled ID as out of range).
     const maxSampleIdx = Math.max(0, Math.min(lo, totalValidators - 1));
     const sampleSpan = maxSampleIdx + 1;
-    const sampleTarget = Math.min(80, sampleSpan);
+    const sampleTarget = Math.min(GLOBAL_REGISTRY_SAMPLE_TARGET, sampleSpan);
     const sampleIds = [];
     for (let k = 0; k < sampleTarget; k += 1) {
       sampleIds.push(Math.min(maxSampleIdx, Math.floor(((k + 0.5) * sampleSpan) / sampleTarget)));
     }
-    const uniqueSampleIds = [...new Set(sampleIds)].sort((a, b) => a - b);
-    const sampleBatches = [];
-    for (let i = 0; i < uniqueSampleIds.length; i += 40) {
-      sampleBatches.push(uniqueSampleIds.slice(i, i + 40));
-    }
-
-    const sampleResponses = await Promise.all(
-      sampleBatches.map((batch) => probeValidatorBatch(baseUrl, batch)),
-    );
-    if (sampleResponses.some((r) => !r.valid)) return null;
-    const sampleItems = sampleResponses.flatMap((r) => r.items);
+    const batchRes = await probeValidatorBatches(baseUrl, sampleIds, 4);
+    if (!batchRes.valid) return null;
+    const sampleItems = batchRes.items;
     if (sampleItems.length === 0) return null;
 
-    const numBins = Math.min(16, sampleItems.length);
+    const numBins = Math.min(GLOBAL_DENSITY_BINS, Math.max(1, Math.floor(sampleItems.length / 4)));
     const binTotals = new Array(numBins).fill(0);
     const binSweepable = new Array(numBins).fill(0);
     let totalSweepable = 0;
@@ -1205,14 +1406,220 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
 
     return {
       totalValidators,
+      confirmedMaxIndex: maxSampleIdx,
       estimatedSweepableValidators: Math.round(totalValidators * sweepableRatio),
       sweepableRatio,
       densityBins,
       sampleSize: sampleItems.length,
       cycleDurationSeconds: cycle?.cycleDurationSeconds ?? null,
       sampledAt: new Date().toISOString(),
-      confidence: sampleItems.length >= 32 ? "high" : "medium",
+      confidence: sampleItems.length >= 64 ? "high" : "medium",
     };
+  }
+
+  async function probeLocalArcSweepables(
+    baseUrl,
+    { cursorIndex, targetIndex, totalValidators, confirmedMaxIndex = null, currentEpoch, spec },
+  ) {
+    const effectiveTotal = Math.max(
+      Math.round(totalValidators),
+      cursorIndex + 1,
+      targetIndex + 1,
+    );
+    const indexDistance = circularForwardDistance(cursorIndex, targetIndex, effectiveTotal);
+    if (!Number.isInteger(indexDistance) || indexDistance <= 0) return null;
+
+    const span = indexDistance - 1;
+    const sampledAtMs = Date.now();
+    if (span === 0) {
+      return {
+        exact: true,
+        targetIndex,
+        probeCursorIndex: cursorIndex,
+        probeIndexDistance: indexDistance,
+        sweepableIndices: [],
+        sampledAtMs,
+      };
+    }
+
+    const maxSafeIdx = Math.max(
+      Number.isInteger(confirmedMaxIndex) ? confirmedMaxIndex : -1,
+      cursorIndex,
+      targetIndex,
+    );
+
+    if (span <= LOCAL_ARC_EXACT_MAX_DISTANCE) {
+      const allIds = [];
+      for (let k = 1; k <= span; k += 1) {
+        allIds.push((cursorIndex + k) % effectiveTotal);
+      }
+      const safeIds = allIds.filter((id) => maxSafeIdx < 0 || id <= maxSafeIdx);
+      const res = await probeValidatorBatches(baseUrl, safeIds, 4).catch(() => ({
+        valid: false,
+        items: [],
+      }));
+      if (!res.valid) return null;
+      if (safeIds.length === span && res.items.length === span) {
+        const sweepableIndices = [];
+        for (const item of res.items) {
+          if (isValidatorSweepEligibleForSampling(item, currentEpoch, spec)) {
+            const idx = Number(item.index);
+            if (Number.isInteger(idx)) sweepableIndices.push(idx);
+          }
+        }
+        return {
+          exact: true,
+          targetIndex,
+          probeCursorIndex: cursorIndex,
+          probeIndexDistance: indexDistance,
+          sweepableIndices,
+          sampledAtMs,
+        };
+      }
+      if (res.items.length === 0) return null;
+      // Partial return near wrap-around boundary: fall back to local density bins
+      const sweepableCount = res.items.filter((item) =>
+        isValidatorSweepEligibleForSampling(item, currentEpoch, spec),
+      ).length;
+      const ratio = sweepableCount / res.items.length;
+      return {
+        exact: false,
+        targetIndex,
+        probeCursorIndex: cursorIndex,
+        probeIndexDistance: indexDistance,
+        densityBins: [ratio],
+        sweepableRatio: ratio,
+        sampleSize: res.items.length,
+        sampledAtMs,
+      };
+    }
+
+    const sampleTarget = Math.min(LOCAL_ARC_SAMPLE_TARGET, span);
+    const sampleIds = [];
+    for (let k = 0; k < sampleTarget; k += 1) {
+      const offset = 1 + Math.floor(((k + 0.5) * span) / sampleTarget);
+      const id = (cursorIndex + offset) % effectiveTotal;
+      if (maxSafeIdx < 0 || id <= maxSafeIdx) {
+        sampleIds.push(id);
+      }
+    }
+    if (sampleIds.length === 0) return null;
+
+    const res = await probeValidatorBatches(baseUrl, sampleIds, 3).catch(() => ({
+      valid: false,
+      items: [],
+    }));
+    if (!res.valid || res.items.length === 0) return null;
+
+    const numBins = Math.min(6, Math.max(1, Math.floor(res.items.length / 10)));
+    const binTotals = new Array(numBins).fill(0);
+    const binSweepable = new Array(numBins).fill(0);
+    let totalSweepable = 0;
+
+    for (const item of res.items) {
+      const idx = Number(item.index);
+      const off = circularForwardDistance(cursorIndex, idx, effectiveTotal);
+      if (off === null || off <= 0 || off >= indexDistance) continue;
+      const bin = Math.min(numBins - 1, Math.floor(((off - 1) / Math.max(1, span)) * numBins));
+      binTotals[bin] += 1;
+      if (isValidatorSweepEligibleForSampling(item, currentEpoch, spec)) {
+        binSweepable[bin] += 1;
+        totalSweepable += 1;
+      }
+    }
+
+    const counted = binTotals.reduce((a, b) => a + b, 0);
+    if (counted === 0) return null;
+    const sweepableRatio = totalSweepable / counted;
+    const densityBins = binTotals.map((count, i) =>
+      count > 0 ? binSweepable[i] / count : sweepableRatio,
+    );
+
+    return {
+      exact: false,
+      targetIndex,
+      probeCursorIndex: cursorIndex,
+      probeIndexDistance: indexDistance,
+      densityBins,
+      sweepableRatio,
+      sampleSize: counted,
+      sampledAtMs,
+    };
+  }
+
+  function resolveLocalArcForCursor(entry, cursorIndex, targetIndex, totalValidators) {
+    if (!entry) return null;
+    const currentDistance = circularForwardDistance(cursorIndex, targetIndex, totalValidators);
+    if (currentDistance === null || currentDistance <= 0 || currentDistance > entry.probeIndexDistance) {
+      return null;
+    }
+    if (entry.exact) {
+      let sweepableAhead = 0;
+      for (const idx of entry.sweepableIndices || []) {
+        const d = circularForwardDistance(cursorIndex, idx, totalValidators);
+        if (d !== null && d > 0 && d < currentDistance) {
+          sweepableAhead += 1;
+        }
+      }
+      return {
+        exact: true,
+        sweepableAhead,
+        indexDistance: currentDistance,
+      };
+    }
+    return {
+      exact: false,
+      densityBins: entry.densityBins,
+      sweepableRatio: entry.sweepableRatio,
+      sampleSize: entry.sampleSize,
+      probeIndexDistance: entry.probeIndexDistance,
+      indexDistance: currentDistance,
+    };
+  }
+
+  function computeEffectiveSweepPerBlock(nowMs, spec) {
+    recentSweepPayloadObs = recentSweepPayloadObs.filter(
+      (o) => nowMs - o.observedAtMs <= SWEEP_PAYLOAD_OBS_TTL_MS,
+    );
+    if (recentSweepPayloadObs.length === 0) return null;
+    const maxW = positiveInt(spec?.maxWithdrawalsPerPayload, DEFAULT_CHAIN_SPEC.maxWithdrawalsPerPayload);
+    const maxPending = positiveInt(
+      spec?.maxPendingPartialsPerWithdrawalsSweep,
+      DEFAULT_CHAIN_SPEC.maxPendingPartialsPerWithdrawalsSweep,
+    );
+    const minSweepW = Math.max(1, maxW - maxPending);
+    let weightedSum = 0;
+    let weightTotal = 0;
+    for (let i = 0; i < recentSweepPayloadObs.length; i += 1) {
+      const w = i + 1;
+      weightedSum += recentSweepPayloadObs[i].sweepCount * w;
+      weightTotal += w;
+    }
+    if (weightTotal <= 0) return null;
+    const avg = weightedSum / weightTotal;
+    return Math.max(minSweepW, Math.min(maxW, Math.round(avg * 10) / 10));
+  }
+
+  function computeObservedIndicesPerSlot(nowMs, totalValidators, spec) {
+    if (!Number.isFinite(totalValidators) || totalValidators <= 0) return null;
+    cursorHistory = cursorHistory.filter((o) => nowMs - o.observedAtMs <= CURSOR_HISTORY_TTL_MS);
+    if (cursorHistory.length < 2) return null;
+    const latest = cursorHistory[cursorHistory.length - 1];
+    const maxScan = positiveInt(
+      spec?.maxValidatorsPerWithdrawalsSweep,
+      DEFAULT_CHAIN_SPEC.maxValidatorsPerWithdrawalsSweep,
+    );
+    for (let i = 0; i < cursorHistory.length - 1; i += 1) {
+      const prev = cursorHistory[i];
+      const deltaSlots = latest.slot - prev.slot;
+      if (deltaSlots < 5 || deltaSlots > 150) continue;
+      if (latest.validatorIndex === prev.validatorIndex) continue;
+      const deltaIdx = circularForwardDistance(prev.validatorIndex, latest.validatorIndex, totalValidators);
+      if (deltaIdx !== null && deltaIdx > 0 && deltaIdx <= deltaSlots * maxScan) {
+        return deltaIdx / deltaSlots;
+      }
+    }
+    return null;
   }
 
   async function fetchWatchedValidators(baseUrl, watched) {
@@ -1503,18 +1910,74 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
           const withdrawals = blk?.data?.message?.body?.execution_payload?.withdrawals || [];
           const blkSlot = Number(blk?.data?.message?.slot ?? fallbackSlot);
           if (!Number.isInteger(blkSlot) || blkSlot < 0) return;
+          const totalVals = cachedRegistryProfile?.totalValidators ?? null;
           const extracted = extractSweepCursorFromWithdrawals(withdrawals, {
-            totalValidators: cachedRegistryProfile?.totalValidators ?? null,
+            totalValidators: totalVals,
             maxValidatorsPerSweep: spec.maxValidatorsPerWithdrawalsSweep,
+            maxWithdrawalsPerPayload: spec.maxWithdrawalsPerPayload,
+            maxPendingPartials: spec.maxPendingPartialsPerWithdrawalsSweep,
           });
           if (!extracted) return;
+
+          const observedAtMs = Date.now();
+          if (extracted.ambiguous) {
+            if (cachedSweepCursor && blkSlot > cachedSweepCursor.slot && totalVals) {
+              const deltaIdx = circularForwardDistance(
+                cachedSweepCursor.validatorIndex,
+                extracted.validatorIndex,
+                totalVals,
+              );
+              const maxPossibleAdvance =
+                (blkSlot - cachedSweepCursor.slot) * spec.maxValidatorsPerWithdrawalsSweep;
+              if (
+                deltaIdx === null ||
+                extracted.validatorIndex === cachedSweepCursor.validatorIndex ||
+                deltaIdx > maxPossibleAdvance
+              ) {
+                return;
+              }
+            } else if (!cachedSweepCursor && extracted.totalWithdrawals > 1) {
+              return;
+            }
+          }
+
+          if (extracted.isFullPayload && extracted.sweepCount >= 1) {
+            const existingIdx = recentSweepPayloadObs.findIndex((o) => o.slot === blkSlot);
+            const obs = {
+              slot: blkSlot,
+              sweepCount: extracted.sweepCount,
+              pendingPartialCount: extracted.pendingPartialCount,
+              observedAtMs,
+            };
+            if (existingIdx >= 0) recentSweepPayloadObs[existingIdx] = obs;
+            else recentSweepPayloadObs.push(obs);
+            recentSweepPayloadObs.sort((a, b) => a.slot - b.slot);
+            if (recentSweepPayloadObs.length > SWEEP_PAYLOAD_OBS_MAX) {
+              recentSweepPayloadObs = recentSweepPayloadObs.slice(-SWEEP_PAYLOAD_OBS_MAX);
+            }
+          }
+
+          const histIdx = cursorHistory.findIndex((o) => o.slot === blkSlot);
+          const histEntry = {
+            slot: blkSlot,
+            validatorIndex: extracted.validatorIndex,
+            observedAtMs,
+          };
+          if (histIdx >= 0) cursorHistory[histIdx] = histEntry;
+          else cursorHistory.push(histEntry);
+          cursorHistory.sort((a, b) => a.slot - b.slot);
+          if (cursorHistory.length > CURSOR_HISTORY_MAX) {
+            cursorHistory = cursorHistory.slice(-CURSOR_HISTORY_MAX);
+          }
+
           if (!cachedSweepCursor || blkSlot >= cachedSweepCursor.slot) {
             cachedSweepCursor = {
               slot: blkSlot,
               validatorIndex: extracted.validatorIndex,
               firstSweepIndex: extracted.firstSweepIndex,
               sweepCount: extracted.sweepCount,
-              observedAt: new Date().toISOString(),
+              pendingPartialCount: extracted.pendingPartialCount,
+              observedAt: new Date(observedAtMs).toISOString(),
             };
           }
         };
@@ -1692,11 +2155,32 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
               nowMs - Date.parse(cachedRegistryProfile.sampledAt || 0) >= REGISTRY_PROBE_TTL_MS &&
               nowMs - lastRegistryProbeAttemptMs >= REGISTRY_PROBE_RETRY_MS));
 
+        const anyWatchedClose =
+          Boolean(cachedSweepCursor && cachedRegistryProfile) &&
+          watchedIndices.some((idxStr) => {
+            const idx = Number(idxStr);
+            if (!Number.isInteger(idx) || idx < 0) return false;
+            const dist = circularForwardDistance(
+              cachedSweepCursor.validatorIndex,
+              idx,
+              cachedRegistryProfile.totalValidators,
+            );
+            return dist !== null && dist <= LOCAL_ARC_MAX_DISTANCE;
+          });
+        const isSweepApproaching =
+          anyWatchedClose ||
+          (lastNextWatchedEtaSeconds !== null &&
+            lastNextWatchedEtaSeconds <= SWEEP_APPROACHING_ETA_SECONDS) ||
+          (lastNextWatchedSlot !== null && headSlot >= lastNextWatchedSlot - 2);
+        const cursorRefreshMs = isSweepApproaching
+          ? SWEEP_CURSOR_APPROACHING_REFRESH_MS
+          : SWEEP_CURSOR_REFRESH_MS;
+
         const needsCursorRefresh =
           headSlot > 0 &&
           (!cachedSweepCursor ||
             (headSlot > cachedSweepCursor.slot &&
-              nowMs - lastSweepCursorAttemptMs >= SWEEP_CURSOR_REFRESH_MS));
+              nowMs - lastSweepCursorAttemptMs >= cursorRefreshMs));
 
         if (needsRegistryProbe) {
           lastRegistryProbeAttemptMs = nowMs;
@@ -1747,6 +2231,109 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
           recordBlockWithdrawals(headBlkRes, Number.isInteger(blkSlot) ? blkSlot : headSlot);
         }
 
+        // For eligible watched validators approaching the sweep cursor (within 65,536 indices),
+        // run a targeted near-field sample (or exact count within 240 indices) so local clusters
+        // of active/exited validators don't distort the final countdown.
+        const localArcs = {};
+        if (cachedSweepCursor && cachedRegistryProfile && !syncData.is_syncing) {
+          const curIdx = cachedSweepCursor.validatorIndex;
+          const totalVals = cachedRegistryProfile.totalValidators;
+          const approachingTargets = [];
+          for (const item of rawValidators) {
+            const idx = Number(item.index);
+            if (!Number.isInteger(idx) || idx < 0) continue;
+            const elig = classifyValidatorSweepEligibility(
+              {
+                index: String(idx),
+                status: item.status || "unknown",
+                balanceGwei: Number(item.balance || 0),
+                effectiveBalanceGwei: Number(item.validator?.effective_balance || 0),
+                withdrawalCredentials: item.validator?.withdrawal_credentials || "",
+                withdrawableEpoch: item.validator?.withdrawable_epoch || null,
+              },
+              currentEpoch,
+              spec,
+            );
+            if (!elig.eligible) continue;
+            const dist = circularForwardDistance(curIdx, idx, totalVals);
+            if (dist !== null && dist > 0 && dist <= LOCAL_ARC_MAX_DISTANCE) {
+              approachingTargets.push({ targetIndex: idx, dist });
+            }
+          }
+          approachingTargets.sort((a, b) => a.dist - b.dist);
+
+          const activeWaitPromises = [];
+          for (const { targetIndex, dist } of approachingTargets.slice(0, LOCAL_ARC_MAX_VALIDATORS)) {
+            const existing = localArcCache.get(targetIndex);
+            let isValid = false;
+            if (existing) {
+              const withinArc = dist <= existing.probeIndexDistance;
+              if (existing.exact) {
+                isValid = withinArc && nowMs - existing.sampledAtMs < LOCAL_ARC_EXACT_TTL_MS;
+              } else {
+                const crossedIntoExact = dist - 1 <= LOCAL_ARC_EXACT_MAX_DISTANCE;
+                const shrankSignificantly = dist < existing.probeIndexDistance * 0.65;
+                isValid =
+                  withinArc &&
+                  !crossedIntoExact &&
+                  !shrankSignificantly &&
+                  nowMs - existing.sampledAtMs < LOCAL_ARC_SAMPLE_TTL_MS;
+              }
+            }
+
+            if (!isValid && !localArcInFlight.has(targetIndex)) {
+              const lastAttempt = localArcLastAttemptMs.get(targetIndex) || 0;
+              if (nowMs - lastAttempt >= LOCAL_ARC_RETRY_MS) {
+                localArcLastAttemptMs.set(targetIndex, nowMs);
+                const probeTargetUrl = baseUrl;
+                const p = probeLocalArcSweepables(baseUrl, {
+                  cursorIndex: curIdx,
+                  targetIndex,
+                  totalValidators: totalVals,
+                  confirmedMaxIndex: cachedRegistryProfile.confirmedMaxIndex ?? null,
+                  currentEpoch,
+                  spec,
+                })
+                  .then((entry) => {
+                    if (entry && cachedBaseUrl === probeTargetUrl) {
+                      localArcCache.set(targetIndex, entry);
+                    }
+                    return entry;
+                  })
+                  .catch(() => null)
+                  .finally(() => {
+                    localArcInFlight.delete(targetIndex);
+                  });
+                localArcInFlight.set(targetIndex, p);
+              }
+            }
+
+            const inFlight = localArcInFlight.get(targetIndex);
+            if (inFlight) activeWaitPromises.push(inFlight);
+          }
+
+          if (activeWaitPromises.length > 0) {
+            await waitWithCap(Promise.all(activeWaitPromises), LOCAL_ARC_WAIT_MS);
+          }
+
+          for (const { targetIndex } of approachingTargets) {
+            const resolved = resolveLocalArcForCursor(
+              localArcCache.get(targetIndex),
+              curIdx,
+              targetIndex,
+              totalVals,
+            );
+            if (resolved) {
+              localArcs[String(targetIndex)] = resolved;
+            }
+          }
+        }
+
+        const effectiveSweepPerBlock = computeEffectiveSweepPerBlock(nowMs, spec);
+        const observedIndicesPerSlot = cachedRegistryProfile
+          ? computeObservedIndicesPerSlot(nowMs, cachedRegistryProfile.totalValidators, spec)
+          : null;
+
         const sweepContext =
           cachedSweepCursor && cachedRegistryProfile
             ? {
@@ -1756,6 +2343,9 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
                 estimatedSweepableValidators: cachedRegistryProfile.estimatedSweepableValidators,
                 sweepableRatio: cachedRegistryProfile.sweepableRatio,
                 densityBins: cachedRegistryProfile.densityBins,
+                localArcs,
+                effectiveSweepPerBlock,
+                observedIndicesPerSlot,
                 cycleDurationSeconds: cachedRegistryProfile.cycleDurationSeconds,
                 confidence: cachedRegistryProfile.confidence,
                 sampledAt: cachedRegistryProfile.sampledAt,
@@ -1768,6 +2358,9 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
                   estimatedSweepableValidators: cachedRegistryProfile.estimatedSweepableValidators,
                   sweepableRatio: cachedRegistryProfile.sweepableRatio,
                   densityBins: cachedRegistryProfile.densityBins,
+                  localArcs: {},
+                  effectiveSweepPerBlock,
+                  observedIndicesPerSlot: null,
                   cycleDurationSeconds: cachedRegistryProfile.cycleDurationSeconds,
                   confidence: cachedRegistryProfile.confidence,
                   sampledAt: cachedRegistryProfile.sampledAt,
@@ -1860,9 +2453,12 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
               validatorsAhead: ns.validatorsAhead,
               sweepableExcessEth: ns.sweepableExcessEth,
               estimatedPayoutEth: ns.estimatedPayoutEth,
+              precision: ns.precision || "global",
             };
           }
         }
+        lastNextWatchedEtaSeconds = nextWatchedSweep ? nextWatchedSweep.etaSeconds : null;
+        lastNextWatchedSlot = nextWatchedSweep ? nextWatchedSweep.estimatedSlot : null;
 
         if (cachedSweepCursor && cachedRegistryProfile) {
           withdrawalSweep = {
@@ -1873,6 +2469,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
             estimatedSweepableValidators: cachedRegistryProfile.estimatedSweepableValidators,
             sweepableRatio: Math.round(cachedRegistryProfile.sweepableRatio * 1000) / 1000,
             maxWithdrawalsPerPayload: spec.maxWithdrawalsPerPayload,
+            effectiveSweepPerBlock,
             cycleDurationSeconds: cachedRegistryProfile.cycleDurationSeconds,
             confidence: cachedRegistryProfile.confidence,
             sampledAt: cachedRegistryProfile.sampledAt,

@@ -45,3 +45,4 @@ lines added since the last Update as that version's summary.
 - Fix Active Alerts timestamp wrapping, slashed validator status pill precedence, and layout stability across validator selections
 - Release PocketWatch v1.0.4
 - Keep validator and group KPI labels, values, and subtitles aligned on single lines
+- Improve withdrawal sweep ETA accuracy with near-field local sampling, exact countdowns, and EIP-7002 throughput tracking

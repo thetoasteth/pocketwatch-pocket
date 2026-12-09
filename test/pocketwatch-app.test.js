@@ -2531,6 +2531,292 @@ test("Beacon client falls back to single-ID binary search when node rejects out-
   });
 });
 
+test("withdrawal sweep estimation uses near-field local sampling, exact countdown, EIP-7002 throughput, and velocity safeguards", async () => {
+  // 1. Unit checks: EIP-7002-only block flagged as ambiguous; velocity fallback & near-horizon EIP-7002 slowdown
+  const eip7002Only = extractSweepCursorFromWithdrawals(
+    [
+      { validator_index: "45000", amount: "1000000000" },
+      { validator_index: "90000", amount: "1000000000" },
+    ],
+    { totalValidators: 200_000, maxValidatorsPerSweep: 16384 },
+  );
+  assert.equal(eip7002Only.sweepCount, 1);
+  assert.equal(eip7002Only.ambiguous, true);
+
+  // Coarse bin falsely 0% -> observed cursor velocity prevents bogus "< 1m" estimate
+  const velArc = computeSweepArcEstimate({
+    cursorIndex: 150_000,
+    targetIndex: 152_000,
+    totalValidators: 200_000,
+    densityBins: [0.5, 0.5, 0.5, 0],
+    observedIndicesPerSlot: 20,
+    proposalRate: 1.0,
+  });
+  assert.equal(velArc.precision, "velocity");
+  assert.equal(velArc.slotsFromCursor, 100); // 2000 / 20 = 100 slots (~20 min), not 1 slot
+
+  // EIP-7002 pending partials cutting automatic sweep to 8/block doubles near-term ETA without doubling full cycle
+  const nominalArc = computeSweepArcEstimate({
+    cursorIndex: 100_000,
+    targetIndex: 101_600,
+    totalValidators: 200_000,
+    densityBins: [1, 1],
+    proposalRate: 1.0,
+  });
+  const slowedArc = computeSweepArcEstimate({
+    cursorIndex: 100_000,
+    targetIndex: 101_600,
+    totalValidators: 200_000,
+    densityBins: [1, 1],
+    effectiveSweepPerBlock: 8,
+    proposalRate: 1.0,
+  });
+  assert.equal(nominalArc.slotsFromCursor, 100);
+  assert.equal(slowedArc.slotsFromCursor, 200);
+  assert.equal(slowedArc.cycleSlots, nominalArc.cycleSlots);
+
+  // Stale cursorSlot behind headSlot never produces an estimatedSlot in the past
+  const clampedEst = estimateValidatorNextSweep({
+    validator: {
+      index: "500100",
+      status: "active_ongoing",
+      balanceGwei: 32_020_000_000,
+      effectiveBalanceGwei: 32_000_000_000,
+      withdrawalType: { code: "0x01" },
+    },
+    sweepContext: {
+      cursorValidatorIndex: 500_000,
+      cursorSlot: 9_600_000,
+      totalValidators: 1_000_000,
+      densityBins: [0.5, 0.5],
+      sweepableRatio: 0.5,
+      confidence: "high",
+    },
+    currentEpoch: 300_000,
+    headSlot: 9_600_020,
+    genesisTime: 1606824023,
+  });
+  assert.ok(clampedEst.estimatedSlot > 9_600_020);
+
+  // 2. End-to-end Beacon client test: dense 1,600-validator active cluster inside a mostly-exited bin
+  await withTempDir(async (dir) => {
+    const store = createStore({
+      dataDir: dir,
+      env: {
+        BEACON_API_URL: "http://100.64.0.10:5052",
+        VALIDATOR_INDICES: "151600",
+      },
+    });
+
+    const TOTAL_VALS = 200_000;
+    let headSlot = 9_600_000;
+    let headWithdrawals = [
+      // 8 leading EIP-7002 pending partials + 8 automatic sweep withdrawals (full 16-item payload)
+      { validator_index: "100", amount: "1000000000" },
+      { validator_index: "200", amount: "1000000000" },
+      { validator_index: "300", amount: "1000000000" },
+      { validator_index: "400", amount: "1000000000" },
+      { validator_index: "500", amount: "1000000000" },
+      { validator_index: "600", amount: "1000000000" },
+      { validator_index: "700", amount: "1000000000" },
+      { validator_index: "800", amount: "1000000000" },
+      { validator_index: "149993", amount: "15000000" },
+      { validator_index: "149994", amount: "15000000" },
+      { validator_index: "149995", amount: "15000000" },
+      { validator_index: "149996", amount: "15000000" },
+      { validator_index: "149997", amount: "15000000" },
+      { validator_index: "149998", amount: "15000000" },
+      { validator_index: "149999", amount: "15000000" },
+      { validator_index: "150000", amount: "15000000" },
+    ];
+
+    // Everything in [100_000, 200_000) is exited EXCEPT the dense cluster [150_000..151_600]
+    // where 100% of validators are active 0x01 (except inside [151_401..151_599] where 4/5 are active = 160 exact).
+    const isActiveVal = (idx) => {
+      if (idx === 151_600) return true;
+      if (idx >= 151_401 && idx <= 151_599) return (idx - 151_401) % 5 !== 0; // 159/199 -> 159 active
+      if (idx >= 150_000 && idx <= 151_400) return true;
+      return idx < 100_000 && idx % 2 === 0;
+    };
+
+    const makeRecord = (idx) => {
+      const active = isActiveVal(idx);
+      return {
+        index: String(idx),
+        balance: active ? "32025000000" : "0",
+        status: active ? "active_ongoing" : "withdrawal_done",
+        validator: {
+          pubkey: "0x" + "11".repeat(48),
+          withdrawal_credentials:
+            "0x01000000000000000000000071c7656ec7ab88b098defb751b7401b5f6d8976f",
+          effective_balance: active ? "32000000000" : "0",
+          slashed: false,
+          activation_epoch: "10000",
+          withdrawable_epoch: active ? "18446744073709551615" : "50000",
+        },
+      };
+    };
+
+    const mockFetch = async (url, opts = {}) => {
+      const parsed = new URL(url);
+      const p = parsed.pathname;
+      if (p === "/eth/v1/node/syncing") {
+        return { data: { head_slot: String(headSlot), sync_distance: "0", is_syncing: false, el_offline: false } };
+      }
+      if (p === "/eth/v1/node/version") return { data: { version: "Lighthouse/v7.0.0" } };
+      if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
+        return { data: { current_justified: { epoch: "300002" }, finalized: { epoch: "300001" } } };
+      }
+      if (p === "/eth/v1/beacon/genesis") return { data: { genesis_time: "1606824023" } };
+      if (p === "/eth/v1/config/spec") {
+        return {
+          data: {
+            SECONDS_PER_SLOT: "12",
+            SLOTS_PER_EPOCH: "32",
+            MAX_WITHDRAWALS_PER_PAYLOAD: "16",
+            MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP: "16384",
+            MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP: "8",
+            MAX_EFFECTIVE_BALANCE: "32000000000",
+            MAX_EFFECTIVE_BALANCE_ELECTRA: "2048000000000",
+          },
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/validators") {
+        const ids = parsed.searchParams.getAll("id").map(Number);
+        return {
+          data: ids
+            .filter((id) => Number.isInteger(id) && id >= 0 && id < TOTAL_VALS)
+            .map(makeRecord),
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
+      if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
+      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
+        return { data: { total_rewards: [] } };
+      }
+      if (p === "/eth/v2/beacon/blocks/head") {
+        return {
+          data: {
+            message: {
+              slot: String(headSlot),
+              body: { execution_payload: { withdrawals: headWithdrawals } },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected mock URL ${p}`);
+    };
+
+    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const snap1 = await client.collectSnapshot();
+    const v1 = snap1.validators[0];
+
+    // Near-field local sampling detects the dense cluster AND 8/block EIP-7002 rate (~1560 sweepable / 8 * 12s ≈ 2360s)
+    assert.equal(snap1.withdrawalSweep.effectiveSweepPerBlock, 8);
+    assert.equal(v1.nextSweep.precision, "local");
+    assert.ok(
+      v1.nextSweep.etaSeconds >= 1900 && v1.nextSweep.etaSeconds <= 2800,
+      `expected ~39m ETA under dense cluster + 8/blk EIP-7002 load, got ${v1.nextSweep.etaSeconds}s`,
+    );
+
+    // Next, test exact near-field countdown (<= 240 indices ahead) with 16/block normal sweep
+    const store2 = createStore({
+      dataDir: dir,
+      env: {
+        BEACON_API_URL: "http://100.64.0.10:5052",
+        VALIDATOR_INDICES: "151600",
+      },
+    });
+    headSlot = 9_600_200;
+    headWithdrawals = Array.from({ length: 16 }, (_, i) => ({
+      validator_index: String(151_385 + i),
+      amount: "15000000",
+    })); // cursor = 151_400, 16 automatic sweeps/block, 200 indices ahead of 151_600
+
+    let exactQueryCount = 0;
+    let proposerDuties = [];
+    const blockBySlot = new Map();
+    const mockFetchExact = async (url, opts) => {
+      const parsed = new URL(url);
+      if (parsed.pathname === "/eth/v1/beacon/states/head/validators") {
+        const ids = parsed.searchParams.getAll("id").map(Number);
+        if (!(ids.length === 1 && ids[0] === 151_600)) exactQueryCount += 1;
+      }
+      if (parsed.pathname.startsWith("/eth/v1/validator/duties/proposer/")) {
+        return { data: proposerDuties };
+      }
+      if (parsed.pathname.startsWith("/eth/v2/beacon/blocks/")) {
+        const key = parsed.pathname.split("/").pop();
+        if (blockBySlot.has(key)) return blockBySlot.get(key);
+      }
+      return mockFetch(url, opts);
+    };
+
+    const client2 = createBeaconClient({ store: store2, fetchImpl: mockFetchExact });
+    const snapExact = await client2.collectSnapshot();
+    const vExact = snapExact.validators[0];
+    // Exactly 159 sweepable validators in [151_401..151_599]
+    assert.equal(vExact.nextSweep.precision, "exact");
+    assert.equal(vExact.nextSweep.validatorsAhead, 159);
+    assert.equal(snapExact.withdrawalSweep.effectiveSweepPerBlock, 16);
+    // ceil((159 + 1) / 16) = 10 blocks -> ~120s (10 slots / 0.99 = 10 slots = 120s)
+    assert.ok(
+      vExact.nextSweep.etaSeconds >= 108 && vExact.nextSweep.etaSeconds <= 144,
+      `expected exact ~120s ETA for 159 sweepable ahead, got ${vExact.nextSweep.etaSeconds}s`,
+    );
+
+    // An EIP-7002-only block 2 slots later must NOT overwrite the sweep cursor to an arbitrary index
+    const queriesBefore = exactQueryCount;
+    headSlot += 2;
+    proposerDuties = [{ slot: String(headSlot), validator_index: "151600" }];
+    blockBySlot.set(String(headSlot), {
+      data: {
+        message: {
+          slot: String(headSlot),
+          body: {
+            execution_payload: {
+              withdrawals: [
+                { validator_index: "1234", amount: "1000000000" },
+                { validator_index: "90000", amount: "1000000000" },
+              ],
+            },
+          },
+        },
+      },
+    });
+    const snapAfterEip7002Only = await client2.collectSnapshot();
+    assert.equal(snapAfterEip7002Only.withdrawalSweep.cursorValidatorIndex, 151_400);
+    assert.equal(exactQueryCount, queriesBefore);
+
+    // Advancing the real sweep cursor inside the exact window updates exact validatorsAhead in memory
+    // with ZERO additional validator probe calls.
+    headSlot += 2;
+    proposerDuties = [{ slot: String(headSlot), validator_index: "151600" }];
+    blockBySlot.set(String(headSlot), {
+      data: {
+        message: {
+          slot: String(headSlot),
+          body: {
+            execution_payload: {
+              withdrawals: Array.from({ length: 16 }, (_, i) => ({
+                validator_index: String(151_485 + i),
+                amount: "15000000",
+              })),
+            },
+          },
+        },
+      },
+    });
+    const snapAdvanced = await client2.collectSnapshot();
+    const vAdvanced = snapAdvanced.validators[0];
+    assert.equal(snapAdvanced.withdrawalSweep.cursorValidatorIndex, 151_500);
+    assert.equal(vAdvanced.nextSweep.precision, "exact");
+    // In [151_501..151_599] (99 indices): indices where (idx - 151_401) % 5 === 0 are skipped -> 20 skipped, 79 active
+    assert.equal(vAdvanced.nextSweep.validatorsAhead, 79);
+    assert.equal(exactQueryCount, queriesBefore);
+  });
+});
+
 test("bulk validator grouping and 7-day attestation archive work across store reloads and HTTP API", async () => {
   await withTempDir(async (dir) => {
     const app = createApp({

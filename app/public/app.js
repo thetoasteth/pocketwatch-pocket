@@ -170,12 +170,17 @@ function renderNextSweepCell(nextSweep) {
   const imminent = rem <= 3600;
   const label = fmtSweepEta(nextSweep);
   const kindPrefix = nextSweep.kind === "full" ? "Full · " : "";
+  const aheadLabel = Number.isFinite(nextSweep.validatorsAhead)
+    ? nextSweep.precision === "exact"
+      ? `${fmtNum(nextSweep.validatorsAhead)} sweepable ahead (exact)`
+      : nextSweep.precision === "local"
+        ? `~${fmtNum(nextSweep.validatorsAhead)} sweepable ahead (local sample)`
+        : `~${fmtNum(nextSweep.validatorsAhead)} sweepable ahead`
+    : null;
   const tipParts = [
     `${nextSweep.kind === "full" ? "Full" : "Partial"} sweep est. ${fmtShortTime(nextSweep.etaTimestamp)}`,
     nextSweep.estimatedSlot ? `Slot #${fmtNum(nextSweep.estimatedSlot)}` : null,
-    Number.isFinite(nextSweep.validatorsAhead)
-      ? `~${fmtNum(nextSweep.validatorsAhead)} sweepable ahead`
-      : null,
+    aheadLabel,
     Number.isFinite(nextSweep.estimatedPayoutEth) && nextSweep.estimatedPayoutEth > 0
       ? `Est. payout ~${fmtEth(nextSweep.estimatedPayoutEth, 4)} (${fmtEth(nextSweep.sweepableExcessEth, 4)} accrued)`
       : nextSweep.sweepableExcessEth > 0
@@ -276,9 +281,21 @@ function renderSweepForecastBar({ sweepContext = null, validator = null, validat
     }
 
     const pct = Number.isFinite(ns.progressPct) ? Math.max(0, Math.min(100, ns.progressPct)) : 0;
+    const aheadMeta = Number.isFinite(ns.validatorsAhead)
+      ? ns.precision === "exact"
+        ? `${fmtNum(ns.validatorsAhead)} sweepable ahead (exact)`
+        : `~${fmtCompactCount(ns.validatorsAhead)} sweepable ahead`
+      : null;
+    const sweepRateMeta =
+      Number.isFinite(sweepContext?.effectiveSweepPerBlock) &&
+      Number.isFinite(sweepContext?.maxWithdrawalsPerPayload) &&
+      sweepContext.effectiveSweepPerBlock < sweepContext.maxWithdrawalsPerPayload - 0.5
+        ? `~${sweepContext.effectiveSweepPerBlock.toFixed(1)}/${sweepContext.maxWithdrawalsPerPayload} sweeps/blk`
+        : null;
     const metaParts = [
       `Queue ${pct.toFixed(0)}%`,
-      Number.isFinite(ns.validatorsAhead) ? `~${fmtCompactCount(ns.validatorsAhead)} sweepable ahead` : null,
+      aheadMeta,
+      sweepRateMeta,
       Number.isInteger(sweepContext?.cursorValidatorIndex)
         ? `Cursor #${fmtNum(sweepContext.cursorValidatorIndex)}`
         : null,
@@ -330,11 +347,18 @@ function renderSweepForecastBar({ sweepContext = null, validator = null, validat
       }
     : sweepContext.nextWatchedSweep || null;
 
+  const fleetRateMeta =
+    Number.isFinite(sweepContext.effectiveSweepPerBlock) &&
+    Number.isFinite(sweepContext.maxWithdrawalsPerPayload) &&
+    sweepContext.effectiveSweepPerBlock < sweepContext.maxWithdrawalsPerPayload - 0.5
+      ? `~${sweepContext.effectiveSweepPerBlock.toFixed(1)}/${sweepContext.maxWithdrawalsPerPayload} sweeps/blk`
+      : null;
   const cursorParts = [
     `Cursor #${fmtNum(sweepContext.cursorValidatorIndex)} / ~${fmtCompactCount(sweepContext.totalValidators)}`,
     Number.isFinite(sweepContext.estimatedSweepableValidators)
       ? `~${fmtCompactCount(sweepContext.estimatedSweepableValidators)} sweepable`
       : null,
+    fleetRateMeta,
     Number.isFinite(sweepContext.cycleDurationSeconds)
       ? `~${fmtDuration(sweepContext.cycleDurationSeconds)} cycle`
       : null,
