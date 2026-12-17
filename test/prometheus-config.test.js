@@ -317,3 +317,12 @@ test("entrypoint and render scripts pass POSIX sh syntax checks", () => {
   execFileSync("/bin/sh", ["-n", RENDER_SCRIPT]);
   execFileSync("/bin/sh", ["-n", path.join(ROOT, "prometheus", "entrypoint.sh")]);
 });
+
+test("Compose excludes the Prometheus database from Pocket backups", () => {
+  const manifest = fs.readFileSync(path.join(ROOT, "pocket.yaml"), "utf8");
+  const compose = manifest.match(/^compose:\r?\n((?: +[^\n]*\n)+)/m)?.[1];
+  assert.ok(compose);
+  assert.match(compose, /^  volumeBindings:$/m);
+  assert.match(compose, /^    prometheus-data:\s+type: managed\s+backupPolicy: exclude\s+workload: database$/m);
+  assert.doesNotMatch(manifest, /^volumes:/m);
+});

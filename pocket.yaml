@@ -13,19 +13,19 @@ compose:
     service: pocketwatch
     port: 8080
     healthcheck: /health
-volumes:
-  pocketwatch-data:
-    type: managed
-    backupPolicy: auto
-    workload: generic
-  prometheus-data:
-    type: managed
-    backupPolicy: exclude
-    workload: database
-  grafana-data:
-    type: managed
-    backupPolicy: auto
-    workload: generic
+  volumeBindings:
+    pocketwatch-data:
+      type: managed
+      backupPolicy: auto
+      workload: generic
+    prometheus-data:
+      type: managed
+      backupPolicy: exclude
+      workload: database
+    grafana-data:
+      type: managed
+      backupPolicy: auto
+      workload: generic
 runtimeVariables:
   - name: BEACON_API_URL
     kind: plain
