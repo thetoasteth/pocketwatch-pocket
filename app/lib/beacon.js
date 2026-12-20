@@ -40,6 +40,9 @@ const CURSOR_HISTORY_TTL_MS = 60 * 60 * 1000;
 const CURSOR_HISTORY_MAX = 16;
 const NEAR_HORIZON_BLOCKS = 600;
 const SWEEP_APPROACHING_ETA_SECONDS = 30 * 60;
+const ATTESTATION_BACKFILL_WINDOW_EPOCHS = 32;
+const ATTESTATION_BACKFILL_PER_POLL = 6;
+const UNFETCHABLE_REWARD_EPOCHS_MAX = 256;
 const COARSE_REGISTRY_PROBES = [
   0, 16, 64, 256, 1024, 4096, 16384, 65536, 150000, 300000, 500000, 750000,
   1000000, 1250000, 1500000, 1750000, 2000000, 2250000, 2500000, 3000000,
@@ -177,6 +180,62 @@ export function computeClockPosition(
     configName: spec?.configName || DEFAULT_CHAIN_SPEC.configName,
     depositChainId: spec?.depositChainId || DEFAULT_CHAIN_SPEC.depositChainId,
     currencySymbol: spec?.currencySymbol || DEFAULT_CHAIN_SPEC.currencySymbol,
+  };
+}
+
+export function evaluateBeaconSyncHealth({
+  syncData = {},
+  finalityData = {},
+  clock = computeClockPosition(),
+  spec = DEFAULT_CHAIN_SPEC,
+} = {}) {
+  const slotsPerEpoch = positiveInt(spec?.slotsPerEpoch, DEFAULT_CHAIN_SPEC.slotsPerEpoch);
+  const secondsPerSlot = positiveInt(spec?.secondsPerSlot, DEFAULT_CHAIN_SPEC.secondsPerSlot);
+  const headSlot = Math.max(0, Number(syncData?.head_slot || 0));
+  const reportedSyncDistance = Math.max(0, Number(syncData?.sync_distance || 0));
+  const currentEpoch = Math.floor(headSlot / slotsPerEpoch);
+
+  // Compare headSlot against the real-time wall-clock slot derived from genesis_time + spec.
+  // An isolated or stalled beacon node with 0 peers often reports is_syncing: false and
+  // sync_distance: 0 while its head_slot is hours or days behind the live chain.
+  const staleHeadThresholdSlots = Math.max(4, Math.ceil(48 / secondsPerSlot));
+  const clockSlotLag =
+    headSlot > 0 && Number.isFinite(clock?.slot) ? Math.max(0, clock.slot - headSlot) : 0;
+  const syncDistance = Math.max(reportedSyncDistance, clockSlotLag);
+  const reportedIsSyncing = Boolean(syncData?.is_syncing);
+  const headStale = headSlot > 0 && clockSlotLag > staleHeadThresholdSlots;
+  const isSyncing = reportedIsSyncing || headStale;
+  const isOptimistic = Boolean(syncData?.is_optimistic);
+  const elOffline = Boolean(syncData?.el_offline);
+
+  const finalizedEpoch = Math.max(0, Number(finalityData?.finalized?.epoch || 0));
+  const justifiedEpoch = Math.max(0, Number(finalityData?.current_justified?.epoch || 0));
+  const finalityGap = Math.max(0, justifiedEpoch - finalizedEpoch);
+  const headEpochLag = finalizedEpoch > 0 ? Math.max(0, currentEpoch - finalizedEpoch) : 0;
+  const clockFinalityLag =
+    finalizedEpoch > 0 && Number.isFinite(clock?.epoch)
+      ? Math.max(0, clock.epoch - finalizedEpoch)
+      : 0;
+  const finalityStale = finalizedEpoch > 0 && clockFinalityLag > 4;
+  const finalityHealthy = finalityGap <= 2 && !finalityStale && headEpochLag <= 4;
+
+  return {
+    headSlot,
+    currentEpoch,
+    syncDistance,
+    reportedSyncDistance,
+    clockSlotLag,
+    isSyncing,
+    reportedIsSyncing,
+    headStale,
+    isOptimistic,
+    elOffline,
+    justifiedEpoch,
+    finalizedEpoch,
+    finalityGap,
+    clockFinalityLag,
+    finalityStale,
+    finalityHealthy,
   };
 }
 
@@ -338,16 +397,27 @@ export function computeRewardStats(
   withdrawals = [],
 ) {
   if (balanceHistory.length < 2) {
-    return { delta24hGwei: null, delta7dGwei: null, estimatedAprPct: null };
+    return {
+      delta24hGwei: null,
+      delta7dGwei: null,
+      delta30dGwei: null,
+      apr24hPct: null,
+      apr7dPct: null,
+      apr30dPct: null,
+      estimatedAprPct: null,
+      historySpanHours: 0,
+    };
   }
   const latest = balanceHistory[balanceHistory.length - 1];
   const oldest = balanceHistory[0];
   const now = Number(latest.ts);
-  const spanMs = now - Number(oldest.ts);
+  const spanMs = Math.max(0, now - Number(oldest.ts));
 
   const HOUR_MS = 3600 * 1000;
   const DAY_MS = 24 * HOUR_MS;
   const WEEK_MS = 7 * DAY_MS;
+  const MONTH_MS = 30 * DAY_MS;
+  const historySpanHours = Math.round((spanMs / HOUR_MS) * 10) / 10;
 
   const findWindowStartIndex = (windowMs, minSpanMs, maxToleranceMs) => {
     if (spanMs < minSpanMs) return -1;
@@ -364,17 +434,38 @@ export function computeRewardStats(
     return bestDiff <= maxToleranceMs ? bestIdx : -1;
   };
 
+  const annualize = (win, { minHours = 0.5, minApr = -50, maxApr = 200 } = {}) => {
+    if (!win || win.coveredHours < minHours || !(effectiveBalanceGwei > 0)) return null;
+    const annualized =
+      (win.earnedGwei / effectiveBalanceGwei) * ((24 * 365) / win.coveredHours) * 100;
+    if (!Number.isFinite(annualized) || annualized < minApr || annualized > maxApr) return null;
+    return Math.round(annualized * 100) / 100;
+  };
+
   const dayStartIdx = findWindowStartIndex(DAY_MS, 18 * HOUR_MS, 6 * HOUR_MS);
   const weekStartIdx = findWindowStartIndex(WEEK_MS, 6 * DAY_MS, 24 * HOUR_MS);
+  const monthStartIdx = findWindowStartIndex(MONTH_MS, 27 * DAY_MS, 3 * DAY_MS);
 
-  const delta24hGwei =
+  const dayWindow =
     dayStartIdx >= 0
-      ? computeWindowEarnings(balanceHistory, dayStartIdx, effectiveBalanceGwei, withdrawals).earnedGwei
+      ? computeWindowEarnings(balanceHistory, dayStartIdx, effectiveBalanceGwei, withdrawals)
       : null;
-  const delta7dGwei =
+  const weekWindow =
     weekStartIdx >= 0
-      ? computeWindowEarnings(balanceHistory, weekStartIdx, effectiveBalanceGwei, withdrawals).earnedGwei
+      ? computeWindowEarnings(balanceHistory, weekStartIdx, effectiveBalanceGwei, withdrawals)
       : null;
+  const monthWindow =
+    monthStartIdx >= 0
+      ? computeWindowEarnings(balanceHistory, monthStartIdx, effectiveBalanceGwei, withdrawals)
+      : null;
+
+  const delta24hGwei = dayWindow ? dayWindow.earnedGwei : null;
+  const delta7dGwei = weekWindow ? weekWindow.earnedGwei : null;
+  const delta30dGwei = monthWindow ? monthWindow.earnedGwei : null;
+
+  const apr24hPct = annualize(dayWindow, { minHours: 12, minApr: -50, maxApr: 200 });
+  const apr7dPct = annualize(weekWindow, { minHours: 5 * 24, minApr: -50, maxApr: 100 });
+  const apr30dPct = annualize(monthWindow, { minHours: 24 * 24, minApr: -50, maxApr: 100 });
 
   const fullWindow = computeWindowEarnings(balanceHistory, 0, effectiveBalanceGwei, withdrawals);
   let estimatedAprPct = null;
@@ -389,7 +480,12 @@ export function computeRewardStats(
   return {
     delta24hGwei,
     delta7dGwei,
+    delta30dGwei,
+    apr24hPct,
+    apr7dPct,
+    apr30dPct,
     estimatedAprPct,
+    historySpanHours,
   };
 }
 
@@ -1117,7 +1213,12 @@ export function estimateValidatorNextSweep({
   };
 }
 
-export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution = null } = {}) {
+export function createBeaconClient({
+  store,
+  fetchImpl = fetchBeacon,
+  execution = null,
+  nowImpl = () => Date.now(),
+} = {}) {
   let cachedBaseUrl = null;
   let cachedGenesisTime = null;
   let cachedSpec = null;
@@ -1139,6 +1240,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
   const localArcInFlight = new Map();
   const localArcLastAttemptMs = new Map();
   const lastObservedBalanceByIndex = new Map();
+  const unfetchableRewardEpochs = new Set();
 
   function resetCachesForUrl(baseUrl) {
     if (baseUrl !== cachedBaseUrl) {
@@ -1162,6 +1264,7 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
       localArcInFlight.clear();
       localArcLastAttemptMs.clear();
       lastObservedBalanceByIndex.clear();
+      unfetchableRewardEpochs.clear();
     }
   }
 
@@ -1775,15 +1878,32 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
       }
 
       const effectiveGenesis = cachedGenesisTime || MAINNET_GENESIS_TIME;
-      const clock = computeClockPosition(effectiveGenesis, Date.now(), spec);
+      const clock = computeClockPosition(effectiveGenesis, nowImpl(), spec);
       const syncData = syncingRes?.data || {};
-      const headSlot = Number(syncData.head_slot || 0);
-      const syncDistance = Number(syncData.sync_distance || 0);
-      const currentEpoch = Math.floor(headSlot / spec.slotsPerEpoch);
-
-      const finalizedEpoch = Number(finalityRes?.data?.finalized?.epoch || 0);
-      const justifiedEpoch = Number(finalityRes?.data?.current_justified?.epoch || 0);
-      const finalityGap = Math.max(0, justifiedEpoch - finalizedEpoch);
+      const syncHealth = evaluateBeaconSyncHealth({
+        syncData,
+        finalityData: finalityRes?.data || {},
+        clock,
+        spec,
+      });
+      const {
+        headSlot,
+        currentEpoch,
+        syncDistance,
+        reportedSyncDistance,
+        clockSlotLag,
+        isSyncing,
+        reportedIsSyncing,
+        headStale,
+        isOptimistic,
+        elOffline,
+        justifiedEpoch,
+        finalizedEpoch,
+        finalityGap,
+        clockFinalityLag,
+        finalityStale,
+        finalityHealthy,
+      } = syncHealth;
 
       const watched = store.getState().validators;
       let validators = [];
@@ -1831,77 +1951,141 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
           });
         }
 
+        const markEpochUnfetchable = (epoch) => {
+          unfetchableRewardEpochs.add(epoch);
+          if (unfetchableRewardEpochs.size > UNFETCHABLE_REWARD_EPOCHS_MAX) {
+            const oldest = unfetchableRewardEpochs.values().next().value;
+            if (oldest !== undefined) unfetchableRewardEpochs.delete(oldest);
+          }
+        };
+
+        const fetchAndRecordAttestationEpoch = async (epoch, { allowFinalityLeakHint = false } = {}) => {
+          const rewardRes = await fetchImpl(
+            `${baseUrl}/eth/v1/beacon/rewards/attestations/${epoch}`,
+            { method: "POST", body: watchedIndices },
+          );
+          const idealRewardsList = Array.isArray(rewardRes?.data?.ideal_rewards)
+            ? rewardRes.data.ideal_rewards
+            : [];
+          const idealByEffective = new Map();
+          for (const ir of idealRewardsList) {
+            const effKey = String(ir.effective_balance ?? "");
+            const idealTotal =
+              Number(ir.source || 0) + Number(ir.target || 0) + Number(ir.head || 0);
+            if (effKey && idealTotal > 0) {
+              idealByEffective.set(effKey, idealTotal);
+            }
+          }
+
+          const totalRewards = rewardRes?.data?.total_rewards || [];
+          const hasIdealZeroLeak =
+            idealRewardsList.length > 0 &&
+            idealRewardsList.every(
+              (ir) =>
+                Number(ir.source || 0) <= 0 &&
+                Number(ir.target || 0) <= 0 &&
+                Number(ir.head || 0) <= 0,
+            );
+          const anyInactivityPenalty = totalRewards.some(
+            (r) => Number(r.inactivity || 0) < 0,
+          );
+          const inInactivityLeak =
+            hasIdealZeroLeak ||
+            anyInactivityPenalty ||
+            (allowFinalityLeakHint && finalizedEpoch > 0 && currentEpoch - finalizedEpoch > 5);
+
+          for (const row of totalRewards) {
+            const idx = String(row.validator_index);
+            const { status, sourceHit, targetHit, headHit, rewardGwei } =
+              classifyAttestationReward(row, { inInactivityLeak });
+            const effBal = effectiveBalanceByIndex.get(idx);
+            const idealRewardGwei =
+              effBal !== undefined && idealByEffective.has(String(effBal))
+                ? idealByEffective.get(String(effBal))
+                : null;
+            const efficiencyPct = computeEpochEfficiency({
+              status,
+              sourceHit,
+              targetHit,
+              headHit,
+              rewardGwei,
+              idealRewardGwei,
+            });
+
+            store.recordAttestationEpoch(idx, {
+              epoch,
+              status,
+              sourceHit,
+              targetHit,
+              headHit,
+              rewardGwei,
+              idealRewardGwei,
+              efficiencyPct,
+            });
+          }
+          return totalRewards.length;
+        };
+
         // Poll attestation rewards for the most recently finalized/completed epoch (currentEpoch - 2)
         const targetRewardEpoch = Math.max(0, currentEpoch - 2);
         const rewardsPollKey = `${targetRewardEpoch}:${[...watchedIndices].sort().join(",")}`;
         if (watchedIndices.length > 0 && rewardsPollKey !== lastRewardsPollKey) {
           try {
-            const rewardRes = await fetchImpl(
-              `${baseUrl}/eth/v1/beacon/rewards/attestations/${targetRewardEpoch}`,
-              { method: "POST", body: watchedIndices },
-            );
-            const idealRewardsList = Array.isArray(rewardRes?.data?.ideal_rewards)
-              ? rewardRes.data.ideal_rewards
-              : [];
-            const idealByEffective = new Map();
-            for (const ir of idealRewardsList) {
-              const effKey = String(ir.effective_balance ?? "");
-              const idealTotal =
-                Number(ir.source || 0) + Number(ir.target || 0) + Number(ir.head || 0);
-              if (effKey && idealTotal > 0) {
-                idealByEffective.set(effKey, idealTotal);
-              }
-            }
-
-            const totalRewards = rewardRes?.data?.total_rewards || [];
-            const hasIdealZeroLeak =
-              idealRewardsList.length > 0 &&
-              idealRewardsList.every(
-                (ir) =>
-                  Number(ir.source || 0) <= 0 &&
-                  Number(ir.target || 0) <= 0 &&
-                  Number(ir.head || 0) <= 0,
-              );
-            const anyInactivityPenalty = totalRewards.some(
-              (r) => Number(r.inactivity || 0) < 0,
-            );
-            const inInactivityLeak =
-              hasIdealZeroLeak ||
-              anyInactivityPenalty ||
-              (finalizedEpoch > 0 && currentEpoch - finalizedEpoch > 5);
-
-            for (const row of totalRewards) {
-              const idx = String(row.validator_index);
-              const { status, sourceHit, targetHit, headHit, rewardGwei } =
-                classifyAttestationReward(row, { inInactivityLeak });
-              const effBal = effectiveBalanceByIndex.get(idx);
-              const idealRewardGwei =
-                effBal !== undefined && idealByEffective.has(String(effBal))
-                  ? idealByEffective.get(String(effBal))
-                  : null;
-              const efficiencyPct = computeEpochEfficiency({
-                status,
-                sourceHit,
-                targetHit,
-                headHit,
-                rewardGwei,
-                idealRewardGwei,
-              });
-
-              store.recordAttestationEpoch(idx, {
-                epoch: targetRewardEpoch,
-                status,
-                sourceHit,
-                targetHit,
-                headHit,
-                rewardGwei,
-                idealRewardGwei,
-                efficiencyPct,
-              });
-            }
+            await fetchAndRecordAttestationEpoch(targetRewardEpoch, {
+              allowFinalityLeakHint: true,
+            });
             lastRewardsPollKey = rewardsPollKey;
           } catch {
             // Some clients or pruned nodes may not expose /rewards/attestations; degrade gracefully.
+          }
+        }
+
+        // Backfill missing epochs within the 32-epoch ribbon window after downtime gaps
+        // (newest-first, bounded per poll so recovering nodes aren't hammered).
+        if (watchedIndices.length > 0 && !reportedIsSyncing && targetRewardEpoch > 0) {
+          const attMap = store.getState().history.attestations || {};
+          const windowStart = Math.max(0, targetRewardEpoch - (ATTESTATION_BACKFILL_WINDOW_EPOCHS - 1));
+          const missingSet = new Set();
+          for (const idx of watchedIndices) {
+            const history = attMap[idx] || [];
+            if (history.length === 0) continue;
+            const recordedEpochs = new Set();
+            let earliestRecorded = Infinity;
+            for (const rec of history) {
+              const ep = Number(rec?.epoch);
+              if (!Number.isFinite(ep)) continue;
+              recordedEpochs.add(ep);
+              if (ep < earliestRecorded) earliestRecorded = ep;
+            }
+            if (!Number.isFinite(earliestRecorded) || earliestRecorded >= targetRewardEpoch - 1) {
+              continue;
+            }
+            const scanStart = Math.max(windowStart, earliestRecorded + 1);
+            for (let ep = targetRewardEpoch - 1; ep >= scanStart; ep -= 1) {
+              if (!recordedEpochs.has(ep) && !unfetchableRewardEpochs.has(ep)) {
+                missingSet.add(ep);
+              }
+            }
+          }
+
+          if (missingSet.size > 0) {
+            const toBackfill = [...missingSet]
+              .sort((a, b) => b - a)
+              .slice(0, ATTESTATION_BACKFILL_PER_POLL);
+            for (const ep of toBackfill) {
+              try {
+                const count = await fetchAndRecordAttestationEpoch(ep, {
+                  allowFinalityLeakHint: false,
+                });
+                if (count === 0) {
+                  markEpochUnfetchable(ep);
+                }
+              } catch {
+                // Pruned or unavailable historical epoch: remember and stop walking older epochs.
+                markEpochUnfetchable(ep);
+                break;
+              }
+            }
           }
         }
 
@@ -2394,6 +2578,19 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
             else break;
           }
 
+          const latestAttestationEpoch = attHistory.length
+            ? Number(attHistory[attHistory.length - 1].epoch)
+            : null;
+          const statusLower = String(item.status || "unknown").toLowerCase();
+          const isActiveOnChain = statusLower.includes("active") && !statusLower.includes("slash");
+          const liveness = isActiveOnChain
+            ? consecutiveMisses >= 2
+              ? "offline"
+              : headStale
+                ? "stale"
+                : "online"
+            : null;
+
           const validatorObj = {
             index: idx,
             pubkey: item.validator?.pubkey || "",
@@ -2402,6 +2599,8 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
                 ? store.getValidatorGroup(idx, item.validator?.pubkey || "")
                 : "",
             status: item.status || "unknown",
+            liveness,
+            latestAttestationEpoch,
             balanceEth: balanceGwei / 1e9,
             balanceGwei,
             effectiveBalanceEth: effectiveBalanceGwei / 1e9,
@@ -2423,7 +2622,12 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
             balanceHistory: balHistory.slice(-48),
             delta24hEth: rewardStats.delta24hGwei !== null ? rewardStats.delta24hGwei / 1e9 : null,
             delta7dEth: rewardStats.delta7dGwei !== null ? rewardStats.delta7dGwei / 1e9 : null,
+            delta30dEth: rewardStats.delta30dGwei !== null ? rewardStats.delta30dGwei / 1e9 : null,
+            apr24hPct: rewardStats.apr24hPct,
+            apr7dPct: rewardStats.apr7dPct,
+            apr30dPct: rewardStats.apr30dPct,
             estimatedAprPct: rewardStats.estimatedAprPct,
+            historySpanHours: rewardStats.historySpanHours,
           };
 
           validatorObj.nextSweep = estimateValidatorNextSweep({
@@ -2484,22 +2688,28 @@ export function createBeaconClient({ store, fetchImpl = fetchBeacon, execution =
         configured: true,
         connected: true,
         error: null,
-        fetchedAt: new Date().toISOString(),
+        fetchedAt: new Date(nowImpl()).toISOString(),
         clock,
         node: {
           version: versionRes?.data?.version || "Unknown",
           headSlot,
           currentEpoch,
           syncDistance,
-          isSyncing: Boolean(syncData.is_syncing),
-          isOptimistic: Boolean(syncData.is_optimistic),
-          elOffline: Boolean(syncData.el_offline),
+          reportedSyncDistance,
+          clockSlotLag,
+          isSyncing,
+          reportedIsSyncing,
+          headStale,
+          isOptimistic,
+          elOffline,
         },
         finality: {
           justifiedEpoch,
           finalizedEpoch,
           gap: finalityGap,
-          healthy: finalityGap <= 2,
+          clockLagEpochs: clockFinalityLag,
+          stale: finalityStale,
+          healthy: finalityHealthy,
         },
         syncCommittee: {
           watchedInCommittee,

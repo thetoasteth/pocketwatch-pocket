@@ -779,21 +779,30 @@ export function createStore({ dataDir, env = process.env }) {
       list.push(snapshot);
     }
 
-    // Retain up to 8 days of history so 7d deltas & APR are accurate across both
-    // Ethereum mainnet (6.4m epochs) and faster chains like Gnosis (80s epochs),
-    // while keeping state.json compact by downsampling points older than 26h to 1/hour.
+    // Retain up to 32 days of history so 24h, 7d, and 30d (1m) deltas & APR are accurate
+    // across both Ethereum mainnet (6.4m epochs) and faster chains like Gnosis (80s epochs),
+    // while keeping state.json compact with tiered downsampling:
+    // - last 26h: most recent 64 points at full resolution, earlier points at 1/6min
+    // - 26h to 8d: 1/hour
+    // - 8d to 32d: 1/6h
     const latestTs = Number(snapshot.ts || Date.now());
-    const maxAgeCutoff = latestTs - 8 * 24 * 3600 * 1000;
-    const recentCutoff = latestTs - 26 * 3600 * 1000;
     const HOUR_MS = 3600 * 1000;
+    const DAY_MS = 24 * HOUR_MS;
     const SIX_MIN_MS = 6 * 60 * 1000;
+    const SIX_HOUR_MS = 6 * HOUR_MS;
+    const maxAgeCutoff = latestTs - 32 * DAY_MS;
+    const mediumCutoff = latestTs - 8 * DAY_MS;
+    const recentCutoff = latestTs - 26 * HOUR_MS;
 
+    const longBuckets = new Map();
     const olderBuckets = new Map();
     const recentAll = [];
     for (const pt of list) {
       const ts = Number(pt.ts || 0);
       if (ts < maxAgeCutoff) continue;
-      if (ts < recentCutoff) {
+      if (ts < mediumCutoff) {
+        longBuckets.set(Math.floor(ts / SIX_HOUR_MS), pt);
+      } else if (ts < recentCutoff) {
         olderBuckets.set(Math.floor(ts / HOUR_MS), pt);
       } else {
         recentAll.push(pt);
@@ -813,9 +822,11 @@ export function createStore({ dataDir, env = process.env }) {
       compactRecent = [...midBuckets.values(), ...tail];
     }
 
-    const compacted = [...olderBuckets.values(), ...compactRecent].sort(
-      (a, b) => Number(a.ts || 0) - Number(b.ts || 0),
-    );
+    const compacted = [
+      ...longBuckets.values(),
+      ...olderBuckets.values(),
+      ...compactRecent,
+    ].sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
     state.history.balances[key] = compacted;
   }
 
@@ -841,8 +852,8 @@ export function createStore({ dataDir, env = process.env }) {
     );
     if (!exists) {
       state.history.withdrawals.unshift(withdrawal);
-      if (state.history.withdrawals.length > 100) {
-        state.history.withdrawals.length = 100;
+      if (state.history.withdrawals.length > 250) {
+        state.history.withdrawals.length = 250;
       }
     }
   }

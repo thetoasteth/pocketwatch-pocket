@@ -335,8 +335,18 @@ export function evaluateAlertConditions({
     }
   }
 
-  // 4. Beacon node syncing / EL offline
+  // 4. Beacon node syncing / stalled head / optimistic sync / EL offline
   if (rules.nodeSyncingEnabled && beacon?.connected && beacon.node) {
+    const syncDistance = Math.max(
+      Number(beacon.node.syncDistance || 0),
+      Number(beacon.node.clockSlotLag || 0),
+    );
+    const headStale = Boolean(beacon.node.headStale);
+    const reportedIsSyncing =
+      beacon.node.reportedIsSyncing !== undefined
+        ? Boolean(beacon.node.reportedIsSyncing)
+        : Boolean(beacon.node.isSyncing) && !headStale;
+
     if (beacon.node.elOffline) {
       findings.push({
         key: "beacon:el_offline",
@@ -345,13 +355,31 @@ export function evaluateAlertConditions({
         title: "Execution layer reported offline by Beacon Node",
         message: "Your Beacon Node reports el_offline=true. Verify your Execution Client and Engine API connection.",
       });
-    } else if (beacon.node.isSyncing && beacon.node.syncDistance > 4) {
+    } else if (headStale && !reportedIsSyncing) {
+      findings.push({
+        key: "beacon:syncing",
+        rule: "node_syncing",
+        severity: syncDistance >= 32 ? "critical" : "warning",
+        title: `Beacon Node head stalled (${syncDistance} slots behind)`,
+        message: `Head slot ${beacon.node.headSlot} is ${syncDistance} slots behind the network clock, yet the node reports is_syncing=false. Check consensus peers, disk space, and client logs.`,
+      });
+    } else if (beacon.node.isSyncing && syncDistance > 4) {
       findings.push({
         key: "beacon:syncing",
         rule: "node_syncing",
         severity: "warning",
-        title: `Beacon Node behind by ${beacon.node.syncDistance} slots`,
-        message: `Head slot ${beacon.node.headSlot} is ${beacon.node.syncDistance} slots behind network head.`,
+        title: `Beacon Node behind by ${syncDistance} slots`,
+        message: `Head slot ${beacon.node.headSlot} is ${syncDistance} slots behind network head.`,
+      });
+    }
+
+    if (!beacon.node.elOffline && beacon.node.isOptimistic) {
+      findings.push({
+        key: "beacon:optimistic",
+        rule: "node_syncing",
+        severity: "warning",
+        title: "Beacon Node in optimistic sync (EL syncing)",
+        message: "Your Beacon Node reports is_optimistic=true while the execution client catches up. Validators cannot attest or propose until optimistic sync finishes.",
       });
     }
   }

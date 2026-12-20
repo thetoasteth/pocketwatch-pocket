@@ -495,13 +495,86 @@ function renderAttestationRibbon(attestations = []) {
   return `<div class="ribbon" aria-label="Recent epoch attestations">${cells}</div>`;
 }
 
-function statusPill(status) {
+function getBeaconSyncSummary(beacon = {}, prom = {}) {
+  if (beacon.connected && beacon.node) {
+    const node = beacon.node;
+    const stalled = Boolean(node.headStale && !node.reportedIsSyncing);
+    const slotLag = Math.max(0, Number(node.syncDistance || node.clockSlotLag || 0));
+    const secPerSlot = Math.max(1, Number(beacon.clock?.secondsPerSlot || 12));
+    const lagDuration = slotLag > 0 ? fmtDuration(slotLag * secPerSlot) : "";
+
+    if (node.elOffline) {
+      return { level: "err", kpi: "EL Offline", rail: "EL offline", slotLag, lagDuration, stalled, optimistic: false };
+    }
+    if (stalled) {
+      return { level: "err", kpi: "Stalled", rail: "stalled", slotLag, lagDuration, stalled: true, optimistic: Boolean(node.isOptimistic) };
+    }
+    if (node.isSyncing) {
+      return { level: "warn", kpi: "Syncing", rail: "syncing", slotLag, lagDuration, stalled: false, optimistic: Boolean(node.isOptimistic) };
+    }
+    if (node.isOptimistic) {
+      return { level: "warn", kpi: "Optimistic", rail: "optimistic", slotLag, lagDuration, stalled: false, optimistic: true };
+    }
+    return { level: "ok", kpi: "Synced", rail: "live", slotLag, lagDuration, stalled: false, optimistic: false };
+  }
+  if (prom?.consensus?.synced === true) {
+    return { level: "ok", kpi: "Synced", rail: null, slotLag: 0, lagDuration: "", stalled: false, optimistic: false };
+  }
+  if (prom?.consensus?.synced === false) {
+    return { level: "warn", kpi: "Syncing", rail: null, slotLag: 0, lagDuration: "", stalled: false, optimistic: false };
+  }
+  return { level: "none", kpi: "—", rail: null, slotLag: 0, lagDuration: "", stalled: false, optimistic: false };
+}
+
+function validatorStatusMeta(validatorOrStatus, beacon = state.snapshot?.beacon) {
+  const isObj = Boolean(validatorOrStatus && typeof validatorOrStatus === "object");
+  const status = isObj ? validatorOrStatus.status : validatorOrStatus;
   const s = String(status || "unknown").toLowerCase();
-  if (s.includes("slash")) return `<span class="pill red">Slashed</span>`;
-  if (s.includes("active")) return `<span class="pill green">Active</span>`;
-  if (s.includes("pending")) return `<span class="pill sky">Pending</span>`;
-  if (s.includes("exit") || s.includes("withdraw")) return `<span class="pill amber">Exited</span>`;
-  return `<span class="pill">${esc(status)}</span>`;
+  if (s.includes("slash")) {
+    return { tone: "red", pillClass: "red", label: "Slashed", isActive: false, title: "Validator has been slashed" };
+  }
+  if (s.includes("active")) {
+    const misses = isObj ? Number(validatorOrStatus.consecutiveMisses || 0) : 0;
+    const liveness = isObj
+      ? validatorOrStatus.liveness ||
+        (misses >= 2 ? "offline" : beacon?.node?.headStale ? "stale" : "online")
+      : beacon?.node?.headStale
+        ? "stale"
+        : "online";
+    if (liveness === "offline") {
+      return {
+        tone: "red",
+        pillClass: "red",
+        label: "Offline",
+        isActive: false,
+        title: `Active on-chain, but missed the last ${misses || 2} consecutive epochs`,
+      };
+    }
+    if (liveness === "stale") {
+      return {
+        tone: "amber",
+        pillClass: "amber",
+        label: "Stale",
+        isActive: false,
+        title: "Beacon node head is behind the network clock; live attestation status cannot be verified",
+      };
+    }
+    return { tone: "green", pillClass: "green", label: "Active", isActive: true, title: "Active and attesting" };
+  }
+  if (s.includes("pending")) {
+    return { tone: "sky", pillClass: "sky", label: "Pending", isActive: false, title: "Pending activation" };
+  }
+  if (s.includes("exit") || s.includes("withdraw")) {
+    return { tone: "amber", pillClass: "amber", label: "Exited", isActive: false, title: "Exited or withdrawable" };
+  }
+  return { tone: "muted", pillClass: "", label: String(status || "Unknown"), isActive: false, title: "" };
+}
+
+function statusPill(validatorOrStatus, beacon = state.snapshot?.beacon) {
+  const meta = validatorStatusMeta(validatorOrStatus, beacon);
+  const cls = meta.pillClass ? `pill ${meta.pillClass}` : "pill";
+  const titleAttr = meta.title ? ` title="${esc(meta.title)}"` : "";
+  return `<span class="${cls}"${titleAttr}>${esc(meta.label)}</span>`;
 }
 
 function severityPill(sev) {
@@ -522,8 +595,13 @@ function updateTopBar(snap) {
   const finDot = $("#hdr-fin-dot");
   if (beacon.finality) {
     $("#hdr-finalized").textContent = fmtNum(beacon.finality.finalizedEpoch);
-    $("#hdr-fin-gap").textContent = `gap ${beacon.finality.gap}`;
-    finDot.className = `dot ${beacon.finality.healthy ? "ok" : "warn"}`;
+    if (beacon.finality.stale && Number(beacon.finality.clockLagEpochs) > 0) {
+      $("#hdr-fin-gap").textContent = `${fmtNum(beacon.finality.clockLagEpochs)} ep behind`;
+      finDot.className = `dot ${beacon.finality.clockLagEpochs >= 16 ? "err" : "warn"}`;
+    } else {
+      $("#hdr-fin-gap").textContent = `gap ${beacon.finality.gap}`;
+      finDot.className = `dot ${beacon.finality.healthy ? "ok" : "warn"}`;
+    }
   } else {
     $("#hdr-finalized").textContent = "—";
     $("#hdr-fin-gap").textContent = "";
@@ -545,8 +623,9 @@ function updateTopBar(snap) {
   const beaconDot = $("#dot-beacon");
   const beaconState = $("#state-beacon");
   if (beacon.connected) {
-    beaconDot.className = `dot ${beacon.node?.isSyncing ? "warn" : "ok"}`;
-    beaconState.textContent = beacon.node?.isSyncing ? "syncing" : "live";
+    const syncInfo = getBeaconSyncSummary(beacon, prom);
+    beaconDot.className = `dot ${syncInfo.level}`;
+    beaconState.textContent = syncInfo.rail || "live";
   } else if (beacon.configured) {
     beaconDot.className = "dot err";
     beaconState.textContent = "error";
@@ -744,8 +823,7 @@ const valUi = {
   collapsed: loadCollapsedGroups(),
 };
 
-function resetValidatorGroupingUi() {
-  valUi.groupKey = null;
+function exitValidatorSelectMode() {
   valUi.selectMode = false;
   valUi.creating = false;
   valUi.newName = "";
@@ -755,6 +833,11 @@ function resetValidatorGroupingUi() {
   valUi.pickerQuery = "";
   valUi.menuGroup = null;
   valUi.renaming = null;
+}
+
+function resetValidatorGroupingUi() {
+  valUi.groupKey = null;
+  exitValidatorSelectMode();
   valUi.search = "";
 }
 
@@ -822,21 +905,12 @@ function fmtEffPct(v) {
   return Number.isFinite(v?.effectivenessPct) ? `${v.effectivenessPct.toFixed(1)}%` : "—";
 }
 
-function validatorStatusMeta(status) {
-  const s = String(status || "unknown").toLowerCase();
-  if (s.includes("slash")) return { tone: "red", label: "Slashed", isActive: false };
-  if (s.includes("active")) return { tone: "green", label: "Active", isActive: true };
-  if (s.includes("pending")) return { tone: "sky", label: "Pending", isActive: false };
-  if (s.includes("exit") || s.includes("withdraw")) return { tone: "amber", label: "Exited", isActive: false };
-  return { tone: "muted", label: String(status || "Unknown"), isActive: false };
-}
-
 function renderValidatorRow(v, activeIndex) {
   const id = String(v.index);
   const checked = valUi.checked.has(id);
   const selected = !valUi.selectMode && valUi.groupKey === null && id === String(activeIndex);
   const balance = Number.isFinite(v.balanceEth) ? v.balanceEth.toFixed(4) : "—";
-  const meta = validatorStatusMeta(v.status);
+  const meta = validatorStatusMeta(v);
   return `
     <div class="vg-row ${selected ? "selected" : ""} ${checked ? "checked" : ""}" role="button" tabindex="0"
       data-vg-row="${esc(id)}" ${valUi.selectMode ? "" : `draggable="true"`}
@@ -845,7 +919,7 @@ function renderValidatorRow(v, activeIndex) {
       ${valUi.selectMode ? `<input type="checkbox" class="vg-check" data-vg-check="${esc(id)}" ${checked ? "checked" : ""} aria-label="Select validator #${esc(id)}" tabindex="-1" />` : ""}
       <span class="vg-dot ${meta.tone}" title="${esc(meta.label)}" aria-label="${esc(meta.label)}"></span>
       <strong class="mono vg-id">#${esc(id)}</strong>
-      ${meta.isActive ? "" : statusPill(v.status)}
+      ${meta.isActive ? "" : statusPill(v)}
       <span class="mono vg-bal">${esc(balance)}</span>
       <span class="mono vg-eff">${esc(fmtEffPct(v))}</span>
     </div>`;
@@ -954,9 +1028,14 @@ function renderSelectBar(allValidators) {
       <div class="vg-createbar">
         <div class="vg-createbar-row">
           <input type="text" id="vg-new-name" maxlength="40" placeholder="New group name" value="${esc(valUi.newName)}" autocomplete="off" aria-label="New group name" />
-          <button type="button" class="btn btn-gold btn-sm" id="btn-vg-create" ${name && n ? "" : "disabled"}>Create${n ? ` (${n})` : ""}</button>
         </div>
-        <div class="card-sub">${n ? `${n} validator${n === 1 ? "" : "s"} ticked` : "Name the group, then tick the validators to put in it"}</div>
+        <div class="vg-createbar-foot">
+          <span class="card-sub">${n ? `${n} validator${n === 1 ? "" : "s"} ticked` : "Name it, then tick validators below"}</span>
+          <div class="vg-createbar-actions">
+            <button type="button" class="btn btn-sm btn-subtle" id="btn-vg-cancel-create">Cancel</button>
+            <button type="button" class="btn btn-gold btn-sm" id="btn-vg-create" ${name && n ? "" : "disabled"}>Create${n ? ` (${n})` : ""}</button>
+          </div>
+        </div>
       </div>`;
   }
   if (!n) {
@@ -991,11 +1070,16 @@ function renderValidatorPicker(snap, allValidators, active) {
         <h2 class="card-title">Tracked (${allValidators.length})</h2>
         <div class="vg-header-actions">
           ${valUi.selectMode ? "" : `<button type="button" class="btn btn-sm" id="btn-vg-new">+ New group</button>`}
-          <button type="button" class="btn btn-sm ${valUi.selectMode ? "btn-gold" : ""}" id="btn-vg-select" aria-pressed="${String(valUi.selectMode)}">${valUi.selectMode ? (valUi.creating ? "Cancel" : "Done") : "Select"}</button>
+          ${
+            valUi.creating
+              ? ""
+              : `<button type="button" class="btn btn-sm ${valUi.selectMode ? "btn-gold" : ""}" id="btn-vg-select" aria-pressed="${String(valUi.selectMode)}">${valUi.selectMode ? "Done" : "Select"}</button>`
+          }
         </div>
       </div>
+      ${valUi.creating ? renderSelectBar(allValidators) : ""}
       ${showSearch ? `<input type="text" id="vg-search" class="vg-search" placeholder="Search index or pubkey" value="${esc(valUi.search)}" autocomplete="off" aria-label="Search validators" />` : ""}
-      ${valUi.selectMode ? renderSelectBar(allValidators) : ""}
+      ${valUi.selectMode && !valUi.creating ? renderSelectBar(allValidators) : ""}
       <div class="vg-scroll" id="vg-scroll">${renderValidatorSections(allValidators, active)}</div>
       ${!hasNamedGroups && !valUi.selectMode ? `<div class="card-sub vg-hint">Use <strong>+ New group</strong> to organise validators, or drag rows between groups.</div>` : ""}
     </div>`;
@@ -1017,6 +1101,137 @@ function applyValidatorGroupingDomState(region) {
   if (topbar) document.documentElement.style.setProperty("--topbar-h", `${topbar.offsetHeight}px`);
 }
 
+function computeWeightedApr(validators = [], field) {
+  let weightedSum = 0;
+  let totalWeight = 0;
+  let simpleSum = 0;
+  let count = 0;
+  for (const v of validators) {
+    const val = v?.[field];
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) continue;
+    const n = Number(val);
+    const weight = Number(v.effectiveBalanceEth);
+    if (Number.isFinite(weight) && weight > 0) {
+      weightedSum += n * weight;
+      totalWeight += weight;
+    }
+    simpleSum += n;
+    count += 1;
+  }
+  if (!count) return null;
+  const avg = totalWeight > 0 ? weightedSum / totalWeight : simpleSum / count;
+  return Math.round(avg * 100) / 100;
+}
+
+function sumOptionalMetric(validators = [], field) {
+  let sum = 0;
+  let hasAny = false;
+  for (const v of validators) {
+    const val = v?.[field];
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) continue;
+    sum += Number(val);
+    hasAny = true;
+  }
+  return hasAny ? sum : null;
+}
+
+function fmtAprPct(val) {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
+  return `${Number(val).toFixed(2)}%`;
+}
+
+function fmtHistorySpanShort(hours) {
+  const h = Number(hours);
+  if (!Number.isFinite(h) || h <= 0) return "";
+  if (h >= 48) return `${Math.floor(h / 24)}d`;
+  if (h >= 1) return `${Math.round(h)}h`;
+  return `${Math.max(1, Math.round(h * 60))}m`;
+}
+
+function buildAprSummary(validators = []) {
+  const list = Array.isArray(validators) ? validators : validators ? [validators] : [];
+  const apr24h = computeWeightedApr(list, "apr24hPct");
+  const apr7d = computeWeightedApr(list, "apr7dPct");
+  const apr30d = computeWeightedApr(list, "apr30dPct");
+  const estimated = computeWeightedApr(list, "estimatedAprPct");
+  const delta24h = sumOptionalMetric(list, "delta24hEth");
+  const delta7d = sumOptionalMetric(list, "delta7dEth");
+  const delta30d = sumOptionalMetric(list, "delta30dEth");
+  const spanHoursList = list
+    .map((v) => Number(v?.historySpanHours))
+    .filter((h) => Number.isFinite(h) && h > 0);
+  const maxSpanHours = spanHoursList.length ? Math.max(...spanHoursList) : 0;
+  return { apr24h, apr7d, apr30d, estimated, delta24h, delta7d, delta30d, maxSpanHours };
+}
+
+function renderAprReadout(validators = [], { compact = false } = {}) {
+  const s = buildAprSummary(validators);
+  const hasWindowed = s.apr24h !== null || s.apr7d !== null || s.apr30d !== null;
+  const spanText = fmtHistorySpanShort(s.maxSpanHours);
+
+  if (!hasWindowed && s.estimated === null) {
+    if (compact) return "";
+    return `
+      <div class="apr-strip">
+        <span class="kpi-label apr-strip-title">Consensus APR</span>
+        <div class="apr-strip-items mono">
+          <span class="card-sub">Collecting balance history…</span>
+        </div>
+      </div>`;
+  }
+
+  if (compact && !hasWindowed && s.estimated !== null) {
+    const tip = `Live annualized estimate${spanText ? ` from ${spanText} of balance history` : ""}. 24h, 7d, and 1m APR appear as local history builds.`;
+    return `
+      <div class="apr-inline mono" title="${esc(tip)}">
+        <span class="apr-k">APR:</span>
+        <span class="apr-v apr-pos">~${s.estimated.toFixed(2)}%</span>
+      </div>`;
+  }
+
+  const windows = [
+    { label: "24h", apr: s.apr24h, delta: s.delta24h, minLabel: "18h", periodName: "24-hour" },
+    { label: "7d", apr: s.apr7d, delta: s.delta7d, minLabel: "6d", periodName: "7-day" },
+    { label: "1m", apr: s.apr30d, delta: s.delta30d, minLabel: "27d", periodName: "30-day (1m)" },
+  ];
+
+  const itemsHtml = windows
+    .map((w) => {
+      const tone = w.apr === null ? "apr-empty" : w.apr < 0 ? "apr-neg" : "apr-pos";
+      const tip =
+        w.apr !== null
+          ? `${w.periodName} consensus APR: ${fmtAprPct(w.apr)}${w.delta !== null ? ` (${fmtSignedEth(w.delta)})` : ""}`
+          : `${w.periodName} APR requires at least ${w.minLabel} of local balance history${spanText ? ` (${spanText} collected so far)` : ""}`;
+      if (compact) {
+        return `<span class="apr-metric" title="${esc(tip)}"><span class="apr-k">${w.label}</span> <span class="apr-v ${tone}">${esc(fmtAprPct(w.apr))}</span></span>`;
+      }
+      return `<span class="apr-chip" title="${esc(tip)}"><span class="apr-k">${w.label}</span><span class="apr-v ${tone}">${esc(fmtAprPct(w.apr))}</span></span>`;
+    })
+    .join(compact ? `<span class="dot-sep apr-dot" aria-hidden="true">·</span>` : "");
+
+  if (compact) {
+    return `
+      <div class="apr-inline mono" aria-label="Consensus APR for 24 hours, 7 days, and 1 month">
+        <span class="apr-k">APR:</span>
+        ${itemsHtml}
+      </div>`;
+  }
+
+  const estChip =
+    s.apr24h === null && s.estimated !== null
+      ? `<span class="apr-chip apr-chip-est" title="${esc(`Live annualized estimate${spanText ? ` from ${spanText} of history` : ""}`)}"><span class="apr-k">Est.</span><span class="apr-v apr-pos">~${s.estimated.toFixed(2)}%</span></span>`
+      : "";
+
+  return `
+    <div class="apr-strip" aria-label="Consensus APR for 24 hours, 7 days, and 1 month">
+      <span class="kpi-label apr-strip-title">Consensus APR</span>
+      <div class="apr-strip-items mono">
+        ${itemsHtml}
+        ${estChip}
+      </div>
+    </div>`;
+}
+
 function renderGroupDetail(snap, members) {
   const key = valUi.groupKey;
   const isAll = key === ALL_VALIDATORS_KEY;
@@ -1033,7 +1248,10 @@ function renderGroupDetail(snap, members) {
   const minEff = effs.length ? Math.min(...effs) : null;
   const d24 = members.some((v) => Number.isFinite(v.delta24hEth)) ? sum("delta24hEth") : null;
   const d7 = members.some((v) => Number.isFinite(v.delta7dEth)) ? sum("delta7dEth") : null;
-  const activeCount = members.filter((v) => String(v.status || "").toLowerCase().includes("active")).length;
+  const memberMetas = members.map((v) => validatorStatusMeta(v, snap.beacon));
+  const activeCount = memberMetas.filter((m) => m.isActive).length;
+  const offlineCount = memberMetas.filter((m) => m.label === "Offline").length;
+  const staleCount = memberMetas.filter((m) => m.label === "Stale").length;
   const sweeps = members
     .map((v) => v.nextSweep)
     .filter((ns) => ns?.eligible && getRemainingSweepSeconds(ns) !== null)
@@ -1050,7 +1268,13 @@ function renderGroupDetail(snap, members) {
             <div class="card-sub">${esc(subtitle)}</div>
           </div>
           <div class="val-badges">
-            <span class="pill ${activeCount === members.length ? "green" : "amber"}">${activeCount}/${members.length} active</span>
+            ${
+              offlineCount > 0
+                ? `<span class="pill red">${offlineCount}/${members.length} offline</span>`
+                : staleCount > 0
+                  ? `<span class="pill amber">Stale (node behind)</span>`
+                  : `<span class="pill ${activeCount === members.length ? "green" : "amber"}">${activeCount}/${members.length} active</span>`
+            }
           </div>
         </div>
 
@@ -1077,6 +1301,8 @@ function renderGroupDetail(snap, members) {
           </div>
         </div>
 
+        ${renderAprReadout(members)}
+
         <div class="val-spark-section">
           ${renderDailyRewards(members.map((v) => v.index))}
         </div>
@@ -1090,7 +1316,7 @@ function renderGroupDetail(snap, members) {
                   (v) => `
                 <tr class="vg-member-row" data-vg-open="${esc(v.index)}" tabindex="0" role="button" title="Open validator #${esc(v.index)}">
                   <td class="mono"><strong>#${esc(v.index)}</strong></td>
-                  <td>${statusPill(v.status)}</td>
+                  <td>${statusPill(v, snap.beacon)}</td>
                   <td class="mono">${fmtEth(v.balanceEth, 4)}</td>
                   <td class="mono">${esc(fmtEffPct(v))}</td>
                   <td class="mono">${fmtSignedEth(v.delta24hEth)}</td>
@@ -1643,26 +1869,24 @@ function handleValidatorGroupingClick(e) {
   if (!(t instanceof Element)) return;
 
   if (t.closest("#btn-vg-select")) {
-    valUi.selectMode = !valUi.selectMode;
-    valUi.creating = false;
-    valUi.newName = "";
-    valUi.checked.clear();
-    valUi.lastChecked = null;
-    valUi.pickerOpen = false;
-    valUi.menuGroup = null;
-    valUi.renaming = null;
+    if (valUi.selectMode) {
+      exitValidatorSelectMode();
+    } else {
+      exitValidatorSelectMode();
+      valUi.selectMode = true;
+    }
+    render();
+    return;
+  }
+  if (t.closest("#btn-vg-cancel-create")) {
+    exitValidatorSelectMode();
     render();
     return;
   }
   if (t.closest("#btn-vg-new")) {
+    exitValidatorSelectMode();
     valUi.selectMode = true;
     valUi.creating = true;
-    valUi.newName = "";
-    valUi.checked.clear();
-    valUi.lastChecked = null;
-    valUi.pickerOpen = false;
-    valUi.menuGroup = null;
-    valUi.renaming = null;
     render();
     $("#vg-new-name")?.focus();
     return;
@@ -1772,9 +1996,8 @@ function handleValidatorGroupingKeydown(e) {
       e.preventDefault();
       createGroupFromChecked();
     } else if (e.key === "Escape") {
-      valUi.selectMode = false;
-      valUi.creating = false;
-      valUi.checked.clear();
+      e.preventDefault();
+      exitValidatorSelectMode();
       render();
     }
     return;
@@ -1810,8 +2033,15 @@ function handleValidatorGroupingKeydown(e) {
     return;
   }
   if (e.key === "Escape" && (valUi.menuGroup || valUi.pickerOpen)) {
+    e.preventDefault();
     valUi.menuGroup = null;
     valUi.pickerOpen = false;
+    render();
+    return;
+  }
+  if (e.key === "Escape" && (valUi.creating || valUi.selectMode)) {
+    e.preventDefault();
+    exitValidatorSelectMode();
     render();
     return;
   }
@@ -1903,10 +2133,24 @@ document.addEventListener("click", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape" || (!valUi.pickerOpen && !valUi.menuGroup)) return;
-  valUi.pickerOpen = false;
-  valUi.menuGroup = null;
-  if (state.view === "validators") render();
+  if (e.key !== "Escape" || state.view !== "validators") return;
+  const target = e.target;
+  if (target instanceof Element && target.id === "vg-search" && valUi.search) return;
+  if (valUi.pickerOpen || valUi.menuGroup) {
+    valUi.pickerOpen = false;
+    valUi.menuGroup = null;
+    render();
+    return;
+  }
+  if (valUi.renaming) {
+    valUi.renaming = null;
+    render();
+    return;
+  }
+  if (valUi.creating || valUi.selectMode) {
+    exitValidatorSelectMode();
+    render();
+  }
 });
 
 function updateChronometerTick() {
@@ -2013,10 +2257,6 @@ function renderCockpit(snap) {
   const avgEff = effVals.length
     ? (effVals.reduce((a, b) => a + b, 0) / effVals.length).toFixed(1)
     : null;
-  const aprVals = validators.map((v) => v.estimatedAprPct).filter((x) => x !== null);
-  const avgApr = aprVals.length
-    ? (aprVals.reduce((a, b) => a + b, 0) / aprVals.length).toFixed(2)
-    : null;
   const syncCount = (beacon.syncCommittee?.watchedInCommittee || []).length;
   const nextProposal = (beacon.proposals || []).find((p) => p.status === "scheduled");
 
@@ -2100,29 +2340,31 @@ function renderCockpit(snap) {
       <div class="card">
         <div class="kpi-label">Total Staked Balance</div>
         <div class="kpi-value">${validators.length ? fmtEth(totalBalance, 4) : "—"}</div>
-        <div class="kpi-foot">
+        <div class="kpi-foot kpi-foot-stack">
           <span>24h: <strong class="mono">${has24h ? fmtSignedEth(total24h) : "—"}</strong></span>
-          ${avgApr ? `<span class="pill green">~${avgApr}% APR</span>` : ""}
+          ${renderAprReadout(validators, { compact: true })}
         </div>
       </div>
 
+      ${(() => {
+        const syncInfo = getBeaconSyncSummary(beacon, prom);
+        const valClass =
+          syncInfo.level === "err" ? "text-err" : syncInfo.level === "warn" ? "text-warn" : "";
+        const footHtml =
+          syncInfo.slotLag > 4
+            ? `<span>${fmtNum(syncInfo.slotLag)} slots${syncInfo.lagDuration ? ` (~${esc(syncInfo.lagDuration)})` : ""} behind</span>`
+            : syncInfo.optimistic
+              ? `<span>EL syncing</span><span class="dot-sep dot-sep-tight" aria-hidden="true">·</span><span>cannot attest</span>`
+              : `<span>CL peers: ${fmtNum(prom.consensus?.peers)}</span><span class="dot-sep dot-sep-tight" aria-hidden="true">·</span><span>EL peers: ${fmtNum(prom.execution?.peers)}</span>`;
+        return `
       <div class="card">
         <div class="kpi-label">Node Sync &amp; Peers</div>
-        <div class="kpi-value">${
-          beacon.connected
-            ? beacon.node?.isSyncing
-              ? "Syncing"
-              : "Synced"
-            : prom.consensus?.synced === true
-              ? "Synced"
-              : "—"
-        }</div>
+        <div class="kpi-value ${valClass}">${esc(syncInfo.kpi)}</div>
         <div class="kpi-foot mono">
-          <span>CL peers: ${fmtNum(prom.consensus?.peers)}</span>
-          <span>·</span>
-          <span>EL peers: ${fmtNum(prom.execution?.peers)}</span>
+          ${footHtml}
         </div>
-      </div>
+      </div>`;
+      })()}
 
       <div class="card">
         <div class="kpi-label">Host Hardware</div>
@@ -2133,7 +2375,7 @@ function renderCockpit(snap) {
         }</div>
         <div class="kpi-foot mono">
           <span>CPU ${prom.host?.cpuPct !== null && prom.host?.cpuPct !== undefined ? `${prom.host.cpuPct.toFixed(0)}%` : "—"}</span>
-          <span>·</span>
+          <span class="dot-sep dot-sep-tight" aria-hidden="true">·</span>
           <span>RAM ${prom.host?.ramPct !== null && prom.host?.ramPct !== undefined ? `${prom.host.ramPct.toFixed(0)}%` : "—"}</span>
         </div>
       </div>
@@ -2174,7 +2416,7 @@ function renderCockpit(snap) {
                         ${v.group ? `<span class="pill group-pill" style="margin-left:6px">${esc(v.group)}</span>` : ""}
                         ${v.inSyncCommittee ? `<span class="pill sky" style="margin-left:6px">Sync</span>` : ""}
                       </td>
-                      <td>${statusPill(v.status)}</td>
+                      <td>${statusPill(v, beacon)}</td>
                       <td class="mono">${fmtEth(v.balanceEth, 4)} <span class="card-sub">/ ${fmtNum(v.effectiveBalanceEth)}</span></td>
                       <td><span class="pill ${v.withdrawalType?.code === "0x02" ? "gold" : ""}">${esc(v.withdrawalType?.code || "—")}</span></td>
                       <td>${renderNextSweepCell(v.nextSweep)}</td>
@@ -2503,7 +2745,7 @@ function renderValidatorDetailRegion(snap) {
             </div>
             <div class="val-badges">
               ${active.group ? `<span class="pill group-pill">${esc(active.group)}</span>` : ""}
-              ${statusPill(active.status)}
+              ${statusPill(active, snap.beacon)}
               ${active.inSyncCommittee ? `<span class="pill sky">In Sync Committee</span>` : ""}
               <span class="pill gold">${esc(active.withdrawalType?.label || "—")}</span>
             </div>
@@ -2523,10 +2765,12 @@ function renderValidatorDetailRegion(snap) {
             <div class="val-kpi val-kpi-delta">
               <div class="kpi-label">24h / 7d Delta</div>
               <div class="kpi-value val-kpi-value">${fmtSignedEth(active.delta24hEth)}</div>
-              <div class="card-sub mono">7d: ${fmtSignedEth(active.delta7dEth)} ${active.estimatedAprPct ? `· ~${active.estimatedAprPct}% APR` : ""}</div>
+              <div class="card-sub mono">7d: ${fmtSignedEth(active.delta7dEth)}</div>
             </div>
             ${renderNextSweepKpi(active)}
           </div>
+
+          ${renderAprReadout([active])}
 
           <div class="val-spark-section">
             ${renderDailyRewards([active.index])}
@@ -2546,7 +2790,11 @@ function renderValidatorDetailRegion(snap) {
           <div class="card-header val-ledger-head">
             <div>
               <h2 class="card-title">Attestation Epoch Ledger</h2>
-              <div class="card-sub">Retains up to 7 days of epoch rewards locally (newest first).</div>
+              <div class="card-sub">${
+                snap.beacon?.node?.headStale
+                  ? `<span class="text-warn">Beacon node head is at epoch ${fmtNum(snap.beacon.node.currentEpoch)} (${fmtNum(Math.max(0, (snap.beacon.clock?.epoch || 0) - snap.beacon.node.currentEpoch))} epochs behind network clock) — newer epochs appear once the node catches up.</span>`
+                  : "Retains up to 7 days of epoch rewards locally (newest first)."
+              }</div>
             </div>
             ${renderAttestationRibbon(active.attestations)}
           </div>
@@ -2738,13 +2986,17 @@ function renderNode(snap) {
     elLevel = "err";
     elLabel = "EL offline";
     elIssues.push(`<span class="pill red">EL Offline</span>`);
-  } else if (el.up === true) {
-    elLevel = "ok";
-    elLabel = "Up";
   } else if (el.up === false) {
     elLevel = "err";
     elLabel = "Down";
     elIssues.push(`<span class="pill red">Down</span>`);
+  } else if (beacon.node?.isOptimistic) {
+    elLevel = "warn";
+    elLabel = "Syncing (optimistic)";
+    elIssues.push(`<span class="pill amber">Syncing</span>`);
+  } else if (el.up === true) {
+    elLevel = "ok";
+    elLabel = "Up";
   }
 
   // ---- Consensus status ----
@@ -2759,8 +3011,13 @@ function renderNode(snap) {
     if (pill) clIssues.push(pill);
   };
   if (beacon.connected) {
-    if (beacon.node?.isSyncing) bumpCl("warn", "Syncing", `<span class="pill amber">Syncing</span>`);
-    else bumpCl("ok", "Synced");
+    if (beacon.node?.headStale && !beacon.node?.reportedIsSyncing) {
+      bumpCl("err", "Stalled", `<span class="pill red">Stalled</span>`);
+    } else if (beacon.node?.isSyncing) {
+      bumpCl("warn", "Syncing", `<span class="pill amber">Syncing</span>`);
+    } else {
+      bumpCl("ok", "Synced");
+    }
     if (beacon.node?.isOptimistic) bumpCl("warn", "Optimistic", `<span class="pill amber">Optimistic</span>`);
     if (beacon.node?.elOffline) bumpCl("err", "EL offline", `<span class="pill red">EL Offline</span>`);
   } else if (cl.synced === true) {
@@ -2773,8 +3030,14 @@ function renderNode(snap) {
 
   const headSlot = beacon.node?.headSlot ?? cl.headSlot;
   const slotLag = beacon.node?.syncDistance ?? cl.slotLag;
+  const secPerSlot = Math.max(1, Number(beacon.clock?.secondsPerSlot || 12));
   const finalizedEpoch = beacon.finality?.finalizedEpoch ?? cl.finalizedEpoch;
   const finalityGap = beacon.finality?.gap ?? null;
+  const finalitySub = beacon.finality?.stale
+    ? `${fmtNum(beacon.finality.clockLagEpochs)} epochs behind`
+    : finalityGap !== null
+      ? `gap ${esc(finalityGap)}`
+      : "";
 
   const elId = clientIdentity(el.version, updates.execution, el.clientHint);
   const clRawVersion =
@@ -2880,7 +3143,7 @@ function renderNode(snap) {
   if (host.clockSynced === false) clockStr = `<span class="text-err">Unsynced</span>`;
   else if (host.clockSynced === true || isNum(host.clockOffsetSec)) {
     const off = fmtClockOffset(host.clockOffsetSec);
-    clockStr = `<span class="${highDrift ? "text-warn" : ""}">${esc(off || "—")}</span>${host.clockSynced === true ? ` <span class="card-sub">· synced</span>` : ""}`;
+    clockStr = `<span class="${highDrift ? "text-warn" : ""}">${esc(off || "—")}</span>${host.clockSynced === true ? `<span class="dot-sep" aria-hidden="true">·</span><span class="card-sub">synced</span>` : ""}`;
   }
 
   const fsRows = filesystems
@@ -2888,8 +3151,8 @@ function renderNode(snap) {
       const used = Math.min(100, Math.max(0, f.usedPct));
       const fill = f.usedPct >= critPct ? "red" : f.usedPct >= warnPct ? "amber" : "";
       const meta = [
-        isNum(f.availBytes) && isNum(f.sizeBytes) ? `${fmtBytes(f.availBytes)} free of ${fmtBytes(f.sizeBytes)}` : null,
-        isNum(f.daysUntilFull) ? `~${fmtNum(f.daysUntilFull)}d runway` : null,
+        isNum(f.availBytes) && isNum(f.sizeBytes) ? nowrap(`${fmtBytes(f.availBytes)} free of ${fmtBytes(f.sizeBytes)}`) : null,
+        isNum(f.daysUntilFull) ? nowrap(`~${fmtNum(f.daysUntilFull)}d runway`) : null,
       ].filter(Boolean).join(sep);
       const device = String(f.device || "").replace(/^\/dev\//, "");
       return `
@@ -2967,9 +3230,15 @@ function renderNode(snap) {
           ${nodeKpi(
             "Head slot",
             fmtNum(headSlot),
-            isNum(slotLag) ? (slotLag === 0 ? "0 behind" : `${fmtNum(slotLag)} slot${slotLag === 1 ? "" : "s"} behind`) : "",
+            isNum(slotLag)
+              ? slotLag === 0
+                ? "0 behind"
+                : slotLag > 4
+                  ? `${fmtNum(slotLag)} slots (~${fmtDuration(slotLag * secPerSlot)}) behind`
+                  : `${fmtNum(slotLag)} slot${slotLag === 1 ? "" : "s"} behind`
+              : "",
           )}
-          ${nodeKpi("Finalized epoch", fmtNum(finalizedEpoch), finalityGap !== null ? `gap ${esc(finalityGap)}` : "")}
+          ${nodeKpi("Finalized epoch", fmtNum(finalizedEpoch), finalitySub)}
           ${nodeKpi("Peers", fmtNum(cl.peers))}
           ${nodeKpi("Memory", withUnit(fmtBytes(cl.memoryBytes)))}
           ${vcCell}
@@ -3430,6 +3699,34 @@ function updateSetupInPlace(snap) {
   return true;
 }
 
+function syncWrappedDots(root = document) {
+  const dots = root.querySelectorAll(".dot-sep");
+  if (!dots.length) return;
+  for (const dot of dots) {
+    dot.classList.remove("dot-hidden", "dot-ghost", "dot-break");
+  }
+  for (const dot of dots) {
+    const prev = dot.previousElementSibling;
+    const next = dot.nextElementSibling;
+    if (!prev || !next) continue;
+    const prevRect = prev.getBoundingClientRect();
+    const nextRect = next.getBoundingClientRect();
+    if (!prevRect.height || !nextRect.height) continue;
+    if (nextRect.top >= prevRect.bottom - 2) {
+      dot.classList.add("dot-hidden");
+      // If removing the dot pulled the next item back onto the same line, keep the wrap
+      // without introducing an extra flex line.
+      const prevAfter = prev.getBoundingClientRect();
+      const nextAfter = next.getBoundingClientRect();
+      if (nextAfter.top < prevAfter.bottom - 2) {
+        dot.classList.remove("dot-hidden");
+        const parentDisplay = dot.parentElement ? getComputedStyle(dot.parentElement).display : "";
+        dot.classList.add(parentDisplay.includes("flex") ? "dot-ghost" : "dot-break");
+      }
+    }
+  }
+}
+
 function render() {
   if (!state.snapshot) return;
   updateTopBar(state.snapshot);
@@ -3437,9 +3734,18 @@ function render() {
 
   const main = $("#main-content");
   if (main.dataset.renderedView === state.view) {
-    if (state.view === "validators" && updateValidatorsInPlace(state.snapshot)) return;
-    if (state.view === "alerts" && updateAlertsInPlace(state.snapshot)) return;
-    if (state.view === "setup" && updateSetupInPlace(state.snapshot)) return;
+    if (state.view === "validators" && updateValidatorsInPlace(state.snapshot)) {
+      syncWrappedDots(main);
+      return;
+    }
+    if (state.view === "alerts" && updateAlertsInPlace(state.snapshot)) {
+      syncWrappedDots(main);
+      return;
+    }
+    if (state.view === "setup" && updateSetupInPlace(state.snapshot)) {
+      syncWrappedDots(main);
+      return;
+    }
   }
 
   if (state.view === "cockpit") main.innerHTML = renderCockpit(state.snapshot);
@@ -3456,6 +3762,7 @@ function render() {
     scrollSelectedValidatorIntoView();
     maybeLoadActiveValidatorLedger(state.snapshot);
   }
+  syncWrappedDots(main);
 }
 
 function setView(view) {
@@ -3934,6 +4241,19 @@ function setSampleMode(enabled) {
 
 $("#toggle-sample")?.addEventListener("change", (e) => {
   setSampleMode(e.target.checked);
+});
+
+let resizeDotsRaf = 0;
+window.addEventListener("resize", () => {
+  if (resizeDotsRaf) return;
+  resizeDotsRaf = requestAnimationFrame(() => {
+    resizeDotsRaf = 0;
+    syncWrappedDots($("#main-content") || document);
+  });
+});
+
+document.fonts?.ready?.then(() => {
+  syncWrappedDots($("#main-content") || document);
 });
 
 updateChronometerTick();

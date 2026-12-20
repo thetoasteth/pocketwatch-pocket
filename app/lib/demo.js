@@ -75,7 +75,12 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
       balanceHistory: makeBalances(32.0391, 0.00012),
       delta24hEth: 0.0027,
       delta7dEth: 0.0189,
+      delta30dEth: 0.0794,
+      apr24hPct: 3.12,
+      apr7dPct: 3.08,
+      apr30dPct: 3.02,
       estimatedAprPct: 3.12,
+      historySpanHours: 744,
     },
     {
       index: "619402",
@@ -100,7 +105,12 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
       balanceHistory: makeBalances(32.0167, 0.00011),
       delta24hEth: 0.0025,
       delta7dEth: 0.0174,
+      delta30dEth: 0.0772,
+      apr24hPct: 2.85,
+      apr7dPct: 2.84,
+      apr30dPct: 2.94,
       estimatedAprPct: 2.94,
+      historySpanHours: 744,
     },
     {
       index: "1108455",
@@ -123,9 +133,14 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
       attestations: makeAttestations([], []),
       attestationHistoryCount: 160,
       balanceHistory: makeBalances(64.1788, 0.00023),
-      delta24hEth: 0.0054,
-      delta7dEth: 0.0378,
+      delta24hEth: 0.0056,
+      delta7dEth: 0.0389,
+      delta30dEth: 0.1652,
+      apr24hPct: 3.19,
+      apr7dPct: 3.17,
+      apr30dPct: 3.14,
       estimatedAprPct: 3.18,
+      historySpanHours: 744,
     },
   ];
 
@@ -158,6 +173,8 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
   };
 
   for (const v of validators) {
+    v.liveness = "online";
+    v.latestAttestationEpoch = baseEpoch - 2;
     v.withdrawableEpoch = "18446744073709551615";
     v.nextSweep = estimateValidatorNextSweep({
       validator: v,
@@ -209,7 +226,11 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
         headSlot: clock.slot,
         currentEpoch: clock.epoch,
         syncDistance: 0,
+        reportedSyncDistance: 0,
+        clockSlotLag: 0,
         isSyncing: false,
+        reportedIsSyncing: false,
+        headStale: false,
         isOptimistic: false,
         elOffline: false,
       },
@@ -217,6 +238,8 @@ export function buildSampleSnapshot({ nodeLabel = "sample-nuc-01" } = {}) {
         justifiedEpoch: clock.epoch - 1,
         finalizedEpoch: clock.epoch - 2,
         gap: 1,
+        clockLagEpochs: 2,
+        stale: false,
         healthy: true,
       },
       syncCommittee: {

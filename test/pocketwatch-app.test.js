@@ -12,6 +12,8 @@ import {
   classifyAttestationReward,
   computeEffectiveness,
   computeRewardStats,
+  computeClockPosition,
+  evaluateBeaconSyncHealth,
   parseChainSpec,
   extractSweepCursorFromWithdrawals,
   classifyValidatorSweepEligibility,
@@ -1267,7 +1269,12 @@ test("Balance history retains 7+ days compactly and APR handles withdrawal sweep
     const shortStats = computeRewardStats(shortHistory, 32_000_000_000);
     assert.ok(shortStats.delta24hGwei > 0);
     assert.equal(shortStats.delta7dGwei, null);
+    assert.equal(shortStats.delta30dGwei, null);
+    assert.ok(shortStats.apr24hPct > 2.5 && shortStats.apr24hPct < 4.0);
+    assert.equal(shortStats.apr7dPct, null);
+    assert.equal(shortStats.apr30dPct, null);
     assert.ok(shortStats.estimatedAprPct > 2.5 && shortStats.estimatedAprPct < 4.0);
+    assert.equal(shortStats.historySpanHours, 25);
 
     // 2. Full 7.5-day history stored via recordBalanceSnapshot (even at fast 80s Gnosis epochs)
     // stays compact AND covers real 7d delta with an automatic withdrawal sweep inside the window
@@ -1296,17 +1303,64 @@ test("Balance history retains 7+ days compactly and APR handles withdrawal sweep
     const statsWithSweep = computeRewardStats(stored, 32_000_000_000);
     assert.ok(statsWithSweep.delta24hGwei > 0);
     assert.ok(statsWithSweep.delta7dGwei > 0);
+    assert.equal(statsWithSweep.delta30dGwei, null);
+    assert.ok(statsWithSweep.apr24hPct > 2.5 && statsWithSweep.apr24hPct < 4.5);
+    assert.ok(statsWithSweep.apr7dPct > 2.5 && statsWithSweep.apr7dPct < 4.5);
+    assert.equal(statsWithSweep.apr30dPct, null);
     assert.ok(
       statsWithSweep.estimatedAprPct !== null &&
         statsWithSweep.estimatedAprPct > 2.5 &&
         statsWithSweep.estimatedAprPct < 4.5,
       `Expected ~3.2% APR despite sweep, got ${statsWithSweep.estimatedAprPct}`,
     );
+
+    // 3. Full 31-day history stored via recordBalanceSnapshot stays compact via tiered downsampling
+    // and computes accurate 24h, 7d, and 30d (1m) APR across multiple withdrawal sweeps
+    let monthBal = 32_000_000_000;
+    const totalHours = 31 * 24;
+    for (let h = 0; h <= totalHours; h += 1) {
+      monthBal += 114_000; // ~3.12% APR on 32e9 effective balance
+      if (h > 0 && h % (8 * 24) === 0) {
+        monthBal = 32_000_000_000; // automatic sweep every 8 days
+      }
+      store.recordBalanceSnapshot("88", {
+        ts: baseTs + h * HOUR_MS,
+        epoch: h * 9,
+        balanceGwei: monthBal,
+        effectiveGwei: 32_000_000_000,
+      });
+    }
+
+    const storedMonth = store.getState().history.balances["88"];
+    assert.ok(
+      storedMonth.length <= 560,
+      `Expected compact 31-day history (<= 560 pts), got ${storedMonth.length} points`,
+    );
+    const monthSpanDays = (storedMonth[storedMonth.length - 1].ts - storedMonth[0].ts) / (24 * HOUR_MS);
+    assert.ok(monthSpanDays >= 30.5, `Expected >= 30.5 days span, got ${monthSpanDays.toFixed(2)} days`);
+
+    const monthStats = computeRewardStats(storedMonth, 32_000_000_000);
+    assert.ok(monthStats.delta24hGwei > 0);
+    assert.ok(monthStats.delta7dGwei > 0);
+    assert.ok(monthStats.delta30dGwei > 0);
+    assert.ok(
+      monthStats.apr24hPct > 2.5 && monthStats.apr24hPct < 4.0,
+      `Expected ~3.12% 24h APR, got ${monthStats.apr24hPct}`,
+    );
+    assert.ok(
+      monthStats.apr7dPct > 2.5 && monthStats.apr7dPct < 4.0,
+      `Expected ~3.12% 7d APR, got ${monthStats.apr7dPct}`,
+    );
+    assert.ok(
+      monthStats.apr30dPct > 2.5 && monthStats.apr30dPct < 4.0,
+      `Expected ~3.12% 30d APR, got ${monthStats.apr30dPct}`,
+    );
   });
 });
 
 test("HTTP server enables GitHub release checks by default and skips them when disabled", async () => {
   await withTempDir(async (dir) => {
+    const liveClock = computeClockPosition();
     let releaseCalls = 0;
     const app = createApp({
       dataDir: dir,
@@ -1316,11 +1370,23 @@ test("HTTP server enables GitHub release checks by default and skips them when d
       fetchImpl: async (url) => {
         const p = new URL(url).pathname;
         if (p === "/eth/v1/node/syncing") {
-          return { data: { head_slot: "100", sync_distance: "0", is_syncing: false, el_offline: false } };
+          return {
+            data: {
+              head_slot: String(liveClock.slot),
+              sync_distance: "0",
+              is_syncing: false,
+              el_offline: false,
+            },
+          };
         }
         if (p === "/eth/v1/node/version") return { data: { version: "Lighthouse/v7.0.0" } };
         if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
-          return { data: { current_justified: { epoch: "3" }, finalized: { epoch: "2" } } };
+          return {
+            data: {
+              current_justified: { epoch: String(liveClock.epoch - 1) },
+              finalized: { epoch: String(liveClock.epoch - 2) },
+            },
+          };
         }
         if (p === "/eth/v1/beacon/genesis") return { data: { genesis_time: "1606824023" } };
         if (p === "/eth/v1/config/spec") return { data: {} };
@@ -3026,5 +3092,257 @@ test("daily attestation rewards aggregate per local day for validators and group
     assert.equal(sampleDays.length, 7);
     assert.ok(sampleDays.slice(0, 6).every((d) => d.epochs > 0));
     assert.ok(sampleDays.some((d) => d.missed > 0));
+  });
+});
+
+test("Beacon client flags stalled wall-clock head, stale finality, optimistic sync, and backfills downtime attestation gaps", async () => {
+  const genesis = 1606824023;
+  // Wall clock at epoch 496,611 slot 23/32 (slot 15,891,575)
+  const liveSlot = 496_611 * 32 + 23;
+  const liveNowMs = (genesis + liveSlot * 12 + 5) * 1000;
+  const liveClock = computeClockPosition(genesis, liveNowMs);
+  assert.equal(liveClock.slot, liveSlot);
+  assert.equal(liveClock.epoch, 496_611);
+
+  // 1. Stalled node stuck ~42h behind (epoch 496,215, finalized 496,213 gap 1) reporting is_syncing=false
+  const stalledHealth = evaluateBeaconSyncHealth({
+    syncData: {
+      head_slot: String(496_215 * 32 + 10),
+      sync_distance: "0",
+      is_syncing: false,
+      is_optimistic: false,
+      el_offline: false,
+    },
+    finalityData: {
+      current_justified: { epoch: "496214" },
+      finalized: { epoch: "496213" },
+    },
+    clock: liveClock,
+  });
+  assert.equal(stalledHealth.headStale, true);
+  assert.equal(stalledHealth.reportedIsSyncing, false);
+  assert.equal(stalledHealth.isSyncing, true);
+  assert.equal(stalledHealth.clockSlotLag, liveSlot - (496_215 * 32 + 10));
+  assert.equal(stalledHealth.syncDistance, stalledHealth.clockSlotLag);
+  assert.equal(stalledHealth.finalityGap, 1);
+  assert.equal(stalledHealth.clockFinalityLag, 398);
+  assert.equal(stalledHealth.finalityStale, true);
+  assert.equal(stalledHealth.finalityHealthy, false);
+
+  // 2. End-to-end: stalled head marks validator liveness "stale" and triggers critical stalled alert;
+  //    then optimistic sync triggers optimistic warning;
+  //    then synced recovery backfills recent missed epochs and flags validator "offline",
+  //    and finally flips back to "online" once attesting again.
+  await withTempDir(async (dir) => {
+    const store = createStore({
+      dataDir: dir,
+      env: { BEACON_API_URL: "http://100.64.0.10:5052", VALIDATOR_INDICES: "482910" },
+    });
+
+    // Seed pre-outage history ending at epoch 496,213 (optimal)
+    store.recordAttestationEpoch("482910", {
+      epoch: 496_213,
+      status: "optimal",
+      sourceHit: true,
+      targetHit: true,
+      headHit: true,
+      rewardGwei: 8192,
+      idealRewardGwei: 8192,
+      efficiencyPct: 100,
+    });
+    store.save();
+
+    let mode = "stalled";
+    const rewardEpochsRequested = [];
+    const prunedBeforeEpoch = 496_605;
+
+    const mockFetch = async (url, opts = {}) => {
+      const p = new URL(url).pathname;
+      if (p === "/eth/v1/config/spec") {
+        return { data: { SECONDS_PER_SLOT: "12", SLOTS_PER_EPOCH: "32", CONFIG_NAME: "mainnet" } };
+      }
+      if (p === "/eth/v1/beacon/genesis") {
+        return { data: { genesis_time: String(genesis) } };
+      }
+      if (p === "/eth/v1/node/version") {
+        return { data: { version: "Lighthouse/v7.0.0" } };
+      }
+      if (p === "/eth/v1/node/syncing") {
+        if (mode === "stalled") {
+          return {
+            data: {
+              head_slot: String(496_215 * 32 + 10),
+              sync_distance: "0",
+              is_syncing: false,
+              is_optimistic: false,
+              el_offline: false,
+            },
+          };
+        }
+        if (mode === "optimistic") {
+          return {
+            data: {
+              head_slot: String(liveSlot),
+              sync_distance: "0",
+              is_syncing: false,
+              is_optimistic: true,
+              el_offline: false,
+            },
+          };
+        }
+        if (mode === "recovered_online") {
+          return {
+            data: {
+              head_slot: String(liveSlot + 32),
+              sync_distance: "0",
+              is_syncing: false,
+              is_optimistic: false,
+              el_offline: false,
+            },
+          };
+        }
+        return {
+          data: {
+            head_slot: String(liveSlot),
+            sync_distance: "0",
+            is_syncing: false,
+            is_optimistic: false,
+            el_offline: false,
+          },
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
+        if (mode === "stalled") {
+          return { data: { current_justified: { epoch: "496214" }, finalized: { epoch: "496213" } } };
+        }
+        const ep = mode === "recovered_online" ? 496_612 : 496_611;
+        return {
+          data: {
+            current_justified: { epoch: String(ep - 1) },
+            finalized: { epoch: String(ep - 2) },
+          },
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/validators") {
+        return {
+          data: [
+            {
+              index: "482910",
+              balance: "32040000000",
+              status: "active_ongoing",
+              validator: {
+                pubkey: "0x" + "11".repeat(48),
+                withdrawal_credentials:
+                  "0x01000000000000000000000071c7656ec7ab88b098defb751b7401b5f6d8976f",
+                effective_balance: "32000000000",
+                slashed: false,
+                activation_epoch: "209712",
+              },
+            },
+          ],
+        };
+      }
+      if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
+      if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
+      if (p.startsWith("/eth/v2/beacon/blocks/")) return { data: null };
+      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
+        const ep = Number(p.split("/").pop());
+        rewardEpochsRequested.push(ep);
+        if (mode !== "stalled" && ep < prunedBeforeEpoch) {
+          const err = new Error(`Beacon API 404 on ${p}`);
+          err.status = 404;
+          throw err;
+        }
+        if (ep === 496_213 || ep >= 496_610) {
+          return {
+            data: {
+              ideal_rewards: [
+                { effective_balance: "32000000000", source: "2100", target: "3900", head: "2192" },
+              ],
+              total_rewards: [
+                { validator_index: "482910", source: "2100", target: "3900", head: "2192" },
+              ],
+            },
+          };
+        }
+        return {
+          data: {
+            ideal_rewards: [
+              { effective_balance: "32000000000", source: "2100", target: "3900", head: "2192" },
+            ],
+            total_rewards: [
+              { validator_index: "482910", source: "-2100", target: "-3900", head: "0" },
+            ],
+          },
+        };
+      }
+      throw new Error(`Unexpected mock URL ${p}`);
+    };
+
+    let currentNowMs = liveNowMs;
+    const client = createBeaconClient({
+      store,
+      fetchImpl: mockFetch,
+      nowImpl: () => currentNowMs,
+    });
+
+    // Phase 1: Stalled node
+    const stalledSnap = await client.collectSnapshot();
+    assert.equal(stalledSnap.node.headStale, true);
+    assert.equal(stalledSnap.node.isSyncing, true);
+    assert.equal(stalledSnap.finality.stale, true);
+    assert.equal(stalledSnap.finality.healthy, false);
+    assert.equal(stalledSnap.validators[0].liveness, "stale");
+
+    const stalledFindings = evaluateAlertConditions({
+      rules: store.getState().rules,
+      beacon: stalledSnap,
+      prometheus: { connected: true },
+    });
+    const stallAlert = stalledFindings.find((f) => f.key === "beacon:syncing");
+    assert.ok(stallAlert);
+    assert.equal(stallAlert.severity, "critical");
+    assert.match(stallAlert.title, /stalled/i);
+
+    // Phase 2: CL caught up to live head, EL still optimistic (and downtime epochs backfilled newest-first)
+    mode = "optimistic";
+    const optSnap = await client.collectSnapshot();
+    assert.equal(optSnap.node.headStale, false);
+    assert.equal(optSnap.node.isSyncing, false);
+    assert.equal(optSnap.node.isOptimistic, true);
+    assert.equal(optSnap.finality.stale, false);
+    assert.equal(optSnap.finality.healthy, true);
+
+    // Backfill fetched 496,609 and walked backward through 496,608..496,605, stopping at pruned 496,604
+    assert.ok(rewardEpochsRequested.includes(496_609));
+    assert.ok(rewardEpochsRequested.includes(496_608));
+    assert.ok(rewardEpochsRequested.includes(496_605));
+    assert.ok(optSnap.validators[0].consecutiveMisses >= 5);
+    assert.equal(optSnap.validators[0].liveness, "offline");
+
+    const optFindings = evaluateAlertConditions({
+      rules: store.getState().rules,
+      beacon: optSnap,
+      prometheus: { connected: true },
+    });
+    assert.ok(optFindings.some((f) => f.key === "beacon:optimistic"));
+    assert.ok(optFindings.some((f) => f.key === "missed_attestations:482910"));
+    assert.equal(optFindings.some((f) => f.key === "beacon:syncing"), false);
+
+    // Phase 3: EL finished syncing, validator attested in epoch 496,610 (head at 496,612)
+    mode = "recovered_online";
+    currentNowMs = (genesis + (liveSlot + 32) * 12 + 5) * 1000;
+    const onlineSnap = await client.collectSnapshot();
+    assert.equal(onlineSnap.node.isOptimistic, false);
+    assert.equal(onlineSnap.node.isSyncing, false);
+    assert.equal(onlineSnap.validators[0].consecutiveMisses, 0);
+    assert.equal(onlineSnap.validators[0].liveness, "online");
+
+    const onlineFindings = evaluateAlertConditions({
+      rules: store.getState().rules,
+      beacon: onlineSnap,
+      prometheus: { connected: true },
+    });
+    assert.equal(onlineFindings.length, 0);
   });
 });

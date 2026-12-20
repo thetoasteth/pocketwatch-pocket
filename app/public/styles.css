@@ -594,8 +594,58 @@ a:hover {
   color: var(--text-dim);
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 2px 7px;
   flex-wrap: wrap;
+}
+
+.kpi-foot-stack {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.apr-inline {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px 5px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-dim);
+}
+
+.apr-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.apr-k {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.apr-v {
+  font-weight: 600;
+}
+
+.apr-pos {
+  color: #86efac;
+}
+
+.apr-neg {
+  color: #fca5a5;
+}
+
+.apr-empty {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.dot-sep.apr-dot {
+  margin: 0;
+  color: var(--text-muted);
 }
 
 /* Node & Host */
@@ -856,6 +906,28 @@ a:hover {
   display: inline-block;
   margin: 0 8px;
   color: var(--text-muted);
+}
+
+.dot-sep-tight {
+  margin: 0;
+}
+
+.dot-sep.dot-hidden {
+  display: none;
+}
+
+.dot-sep.dot-ghost {
+  visibility: hidden;
+}
+
+.dot-sep.dot-break {
+  display: block;
+  width: 0;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  visibility: hidden;
 }
 
 .nowrap {
@@ -1128,7 +1200,7 @@ tr.clickable:hover td {
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   padding: 10px;
   border-radius: 8px;
   border: 1px solid var(--gold);
@@ -1145,7 +1217,22 @@ tr.clickable:hover td {
   min-width: 0;
 }
 
-.vg-createbar-row .btn {
+.vg-createbar-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vg-createbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.vg-createbar-actions .btn {
   white-space: nowrap;
 }
 
@@ -2020,6 +2107,46 @@ tr.clickable:hover td {
 .val-kpi-value {
   font-size: clamp(16px, 1.45vw, 20px);
   white-space: nowrap;
+}
+
+.apr-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.apr-strip-title {
+  white-space: nowrap;
+}
+
+.apr-strip-items {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.apr-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.apr-chip-est {
+  border-color: rgba(34, 197, 94, 0.28);
 }
 
 .val-spark-section {
