@@ -251,7 +251,13 @@ export function createApp({
     getUrl: () => store.getEffectiveExecutionRpcUrl(),
     ...(executionFetchImpl ? { fetchImpl: executionFetchImpl } : {}),
   });
-  const beacon = createBeaconClient({ store, execution, ...(fetchImpl ? { fetchImpl } : {}) });
+  const beacon = createBeaconClient({
+    store, execution,
+    beaconSignals: prometheus.beaconSignals,
+    validatorCommittee: prometheus.validatorCommittee,
+    validatorPerformance: prometheus.validatorPerformance,
+    ...(fetchImpl ? { fetchImpl } : {}),
+  });
   const alertManager = createAlertManager({
     store,
     nodeLabel,

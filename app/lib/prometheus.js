@@ -267,9 +267,36 @@ export function extractClientVersion(infoRows = [], { expectedLayer = null } = {
   return anyClientMatch || fallback || { version: null, clientHint: null };
 }
 
+const PRYSM_GAUGES = [
+  "validator_balance",
+  "validator_correctly_voted_source",
+  "validator_correctly_voted_target",
+  "validator_correctly_voted_head",
+];
+
+// Prysm updates these four gauges together during the last slot of epoch N,
+// reporting votes for N-1. Scrape timestamps alone cannot establish that an
+// unchanged gauge was updated. Require a change across the reporting window.
+function readPerformance(series, boundary, slotSec, margin) {
+  const before = series[0].filter(([ts]) => ts >= boundary - slotSec - margin && ts < boundary - slotSec).at(-1);
+  const after = series[0].filter(([ts]) => ts >= boundary && ts <= boundary + margin).at(-1);
+  if (!before || !after) return null;
+  const sample = (ts) => series.map((points) => {
+    const value = points.find(([time]) => time === ts)?.[1];
+    return value == null || value === "" ? NaN : Number(value);
+  });
+  const a = sample(before[0]);
+  const b = sample(after[0]);
+  const valid = ([balance, ...votes]) => Number.isSafeInteger(Math.round(balance * 1e9))
+    && balance > 0 && votes.every((v) => v === 0 || v === 1);
+  if (!valid(a) || !valid(b) || a.every((v, i) => v === b[i])) return null;
+  return b;
+}
+
 export function createPrometheusClient({
   baseUrl = "http://prometheus:9090",
   fetchImpl = fetchJson,
+  nowImpl = Date.now,
 } = {}) {
   const root = String(baseUrl || "http://prometheus:9090").replace(/\/+$/, "");
 
@@ -280,6 +307,137 @@ export function createPrometheusClient({
       throw new Error(payload?.error || "Prometheus query failed");
     }
     return payload.data?.result || [];
+  }
+
+  // An instant vector may silently reuse minutes-old samples. Only accept the
+  // latest successful scrape of one target, including its original timestamps.
+  function latestScrape(rows, job, since = 0) {
+    const series = rows.filter((s) => s.metric?.job === job);
+    const up = series.filter((s) => s.metric.__name__ === "up");
+    const [ts, ok] = up[0]?.values?.at(-1) || [];
+    const age = nowImpl() / 1000 - ts;
+    if (up.length !== 1 || !up[0].metric.instance || Number(ok) !== 1 ||
+        !Number.isFinite(age) || age < -2 || age > 45 || ts < since) return [];
+    return series.filter((s) => s.metric.instance === up[0].metric.instance &&
+      s.values?.at(-1)?.[0] === ts);
+  }
+
+  async function beaconSignals() {
+    const names = [
+      "up", "beacon_head_slot", "beacon_clock_time_slot", "head_finalized_epoch",
+      "beacon_finalized_epoch", "beacon_current_justified_epoch", "beacon_syncing",
+      "beacon_node_syncing", "sync_eth2_synced", "forkchoice_updated_valid_node_count",
+      "(new_payload|forkchoice_updated)_(optimistic|invalid)_node_count",
+      "process_resident_memory_bytes", "node_memory_MemAvailable_bytes",
+      "node_memory_MemTotal_bytes", "prysm_version", ".*_build_info",
+    ];
+    const rows = await queryInstant(`{job=~"consensus|node_exporter",__name__=~"${names.join("|")}"}[45s]`);
+    const cl = latestScrape(rows, "consensus");
+    const host = latestScrape(rows, "node_exporter");
+    const gauge = (samples, name, offset = -1) => {
+      const found = samples.filter((s) => s.metric.__name__ === name);
+      const raw = found[0]?.values.at(offset)?.[1];
+      return found.length === 1 && raw != null && raw !== "" && Number.isSafeInteger(Number(raw)) && Number(raw) >= 0
+        ? Number(raw) : null;
+    };
+    // Prysm has counters for Engine API results, not gauges for the two
+    // execution flags. Compare the same two scrapes, rejecting resets and gaps.
+    const up = cl.find((s) => s.metric.__name__ === "up")?.values;
+    const [ts] = up?.at(-1) || [];
+    const [prev, wasUp] = up?.at(-2) || [];
+    const delta = (name) => {
+      const series = cl.find((s) => s.metric.__name__ === name);
+      const a = gauge(cl, name, -2);
+      const b = gauge(cl, name);
+      return a != null && b != null && series.values.at(-2)[0] === prev ? b - a : NaN;
+    };
+    const advancing = Number(wasUp) === 1 && ts > prev && ts - prev <= 30 &&
+      delta("beacon_head_slot") > 0 && delta("forkchoice_updated_valid_node_count") > 0 &&
+      ["new_payload_optimistic", "new_payload_invalid", "forkchoice_updated_optimistic",
+        "forkchoice_updated_invalid"].every((prefix) => delta(prefix + "_node_count") === 0) &&
+      !cl.some(({ metric, values }) => {
+        const name = metric.__name__;
+        if (name === "sync_eth2_synced") return Number(values.at(-1)[1]) !== 1;
+        return ["beacon_syncing", "beacon_node_syncing"].includes(name) && Number(values.at(-1)[1]) !== 0;
+      });
+    const info = extractClientVersion(cl, { expectedLayer: "consensus" });
+    const parsed = parseClientVersion(info.version, info.clientHint);
+    return {
+      advancing,
+      sampledAt: ts,
+      clockSlot: gauge(cl, "beacon_clock_time_slot"),
+      head: gauge(cl, "beacon_head_slot"),
+      finalized: gauge(cl, "head_finalized_epoch"),
+      processedFinalized: gauge(cl, "beacon_finalized_epoch"),
+      justified: gauge(cl, "beacon_current_justified_epoch"),
+      version: parsed?.layer === "consensus" ? info.version : null,
+      rss: gauge(cl, "process_resident_memory_bytes"),
+      available: gauge(host, "node_memory_MemAvailable_bytes"),
+      total: gauge(host, "node_memory_MemTotal_bytes"),
+    };
+  }
+
+  async function validatorCommittee(pubkeys, periodStart) {
+    const keys = pubkeys.map((key) => String(key).toLowerCase());
+    if (!keys.length || keys.some((key) => !/^0x[0-9a-f]{96}$/.test(key))) return null;
+    const members = new Set();
+    for (let i = 0; i < keys.length; i += 32) {
+      const batch = keys.slice(i, i + 32);
+      const rows = await queryInstant(`{job="validator",__name__=~"up|validator_in_sync_committee",pubkey=~"(?i)(${batch.join("|")})?"}[45s]`);
+      const samples = latestScrape(rows, "validator", periodStart);
+      for (const key of batch) {
+        const found = samples.filter((s) => s.metric.__name__ === "validator_in_sync_committee" &&
+          s.metric.pubkey?.toLowerCase() === key);
+        const value = found[0]?.values.at(-1)[1];
+        if (found.length !== 1 || !["0", "1"].includes(value)) return null;
+        if (value === "1") members.add(key);
+      }
+    }
+    return members;
+  }
+
+  // Raw range vectors preserve original scrape timestamps (no PromQL lookback
+  // interpolation). Restrict the query to watched full pubkeys and two updates.
+  async function validatorPerformance(pubkeys, clock) {
+    const keys = [...new Set(pubkeys.map((k) => String(k).toLowerCase())
+      .filter((k) => /^0x[0-9a-f]{96}$/.test(k)))];
+    const results = new Map();
+    const epochSec = clock.secondsPerSlot * clock.slotsPerEpoch;
+    const boundary = clock.genesisTime + clock.epoch * epochSec;
+    const margin = Math.min(60, Math.floor(epochSec / 3));
+    const duration = epochSec + clock.secondsPerSlot + 2 * margin + 1;
+    if (clock.epoch < 2 || duration > 1800) return results;
+    for (let i = 0; i < keys.length; i += 32) {
+      const batch = keys.slice(i, i + 32);
+      const expr = `{job="validator",__name__=~"${PRYSM_GAUGES.join("|")}",pubkey=~"(?i)${batch.join("|")}"}[${duration}s]`;
+      const url = `${root}/api/v1/query?time=${boundary + margin}&query=${encodeURIComponent(expr)}`;
+      const payload = await fetchImpl(url);
+      if (payload?.status !== "success" || payload.data?.resultType !== "matrix") break;
+      const byKey = new Map();
+      for (const { metric, values } of payload.data.result) {
+        const key = String(metric?.pubkey || "").toLowerCase();
+        if (!batch.includes(key) || metric.job !== "validator") continue;
+        const entry = byKey.get(key) || { instance: metric.instance, gauges: new Map() };
+        if (entry.instance !== metric.instance || entry.gauges.has(metric.__name__)) entry.ambiguous = true;
+        entry.gauges.set(metric.__name__, values);
+        byKey.set(key, entry);
+      }
+      for (const [key, entry] of byKey) {
+        const series = PRYSM_GAUGES.map((name) => entry.gauges.get(name));
+        if (entry.ambiguous || !series.every(Array.isArray)) continue;
+        const current = readPerformance(series, boundary, clock.secondsPerSlot, margin);
+        if (!current) continue;
+        const previous = readPerformance(series, boundary - epochSec, clock.secondsPerSlot, margin);
+        const [balance, source, target, head] = current;
+        results.set(key, {
+          epoch: clock.epoch - 2,
+          sourceHit: source === 1, targetHit: target === 1, headHit: head === 1,
+          // Includes all consensus balance movements, not just attestation rewards.
+          balanceDeltaGwei: previous ? Math.round(balance * 1e9) - Math.round(previous[0] * 1e9) : null,
+        });
+      }
+    }
+    return results;
   }
 
   async function queryScalar(expr) {
@@ -588,6 +746,9 @@ export function createPrometheusClient({
   }
 
   return {
+    beaconSignals,
+    validatorCommittee,
+    validatorPerformance,
     queryInstant,
     queryScalar,
     queryRange,

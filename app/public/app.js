@@ -455,7 +455,7 @@ function renderSparkline(points, { color = "#e5a93b", min = null, max = null } =
 }
 
 function computeEpochEfficiencyClient(a) {
-  if (!a || a.status === "leak" || a.status === "unknown") return null;
+  if (!a || a.livenessOnly || a.status === "leak" || a.status === "unknown") return null;
   if (a.status === "missed") return 0;
   if (Number.isFinite(Number(a.efficiencyPct))) return Number(a.efficiencyPct);
   if (Number.isFinite(Number(a.idealRewardGwei)) && Number(a.idealRewardGwei) > 0) {
@@ -469,6 +469,14 @@ function formatVoteMark(hit) {
   if (hit === true) return "✓";
   if (hit === false) return "✕";
   return "—";
+}
+
+function ledgerAmount(row) {
+  if (row.voteSource === "prometheus") {
+    return Number.isFinite(row.balanceDeltaGwei)
+      ? `${row.balanceDeltaGwei > 0 ? "+" : ""}${fmtNum(row.balanceDeltaGwei)} Gwei` : "—";
+  }
+  return Number.isFinite(row.rewardGwei) ? `${fmtNum(row.rewardGwei)} Gwei reward` : "—";
 }
 
 function renderAttestationRibbon(attestations = []) {
@@ -488,7 +496,9 @@ function renderAttestationRibbon(attestations = []) {
               : `S${formatVoteMark(a.sourceHit)} T${formatVoteMark(a.targetHit)} H${formatVoteMark(a.headHit)}`;
       const eff = computeEpochEfficiencyClient(a);
       const effText = eff !== null ? ` (${eff.toFixed(1)}%)` : "";
-      const tip = `Epoch ${a.epoch} · ${a.status.toUpperCase()}${effText} · ${votes} · Reward: ${fmtNum(a.rewardGwei)} Gwei`;
+      const tip = a.livenessOnly
+        ? `Epoch ${a.epoch} · ${a.status === "live" ? "Participation observed" : "No participation observed"} (lightweight check)`
+        : `Epoch ${a.epoch} · ${a.status.toUpperCase()}${effText} · ${votes} · ${a.voteSource === "prometheus" ? "Net balance change " : ""}${ledgerAmount(a)}`;
       return `<span class="tick ${esc(a.status)}" title="${esc(tip)}"></span>`;
     })
     .join("");
@@ -541,13 +551,20 @@ function validatorStatusMeta(validatorOrStatus, beacon = state.snapshot?.beacon)
       : beacon?.node?.headStale
         ? "stale"
         : "online";
+    if (liveness === "unknown" || liveness === "inactive") {
+      const unknown = liveness === "unknown";
+      return {
+        tone: "amber", pillClass: "amber", label: unknown ? "Unverified" : "Inactive", isActive: false,
+        title: unknown ? "No recent participation data" : "No activity observed in the latest check",
+      };
+    }
     if (liveness === "offline") {
       return {
         tone: "red",
         pillClass: "red",
         label: "Offline",
         isActive: false,
-        title: `Active on-chain, but missed the last ${misses || 2} consecutive epochs`,
+        title: `No activity observed for the last ${misses || 2} consecutive epochs`,
       };
     }
     if (liveness === "stale") {
@@ -556,7 +573,7 @@ function validatorStatusMeta(validatorOrStatus, beacon = state.snapshot?.beacon)
         pillClass: "amber",
         label: "Stale",
         isActive: false,
-        title: "Beacon node head is behind the network clock; live attestation status cannot be verified",
+        title: "Validator checks are paused. Showing the last known balance.",
       };
     }
     return { tone: "green", pillClass: "green", label: "Active", isActive: true, title: "Active and attesting" };
@@ -901,7 +918,7 @@ function matchesValidatorSearch(v, query) {
   );
 }
 
-function fmtEffPct(v) {
+function formatParticipation(v) {
   return Number.isFinite(v?.effectivenessPct) ? `${v.effectivenessPct.toFixed(1)}%` : "—";
 }
 
@@ -915,13 +932,13 @@ function renderValidatorRow(v, activeIndex) {
     <div class="vg-row ${selected ? "selected" : ""} ${checked ? "checked" : ""}" role="button" tabindex="0"
       data-vg-row="${esc(id)}" ${valUi.selectMode ? "" : `draggable="true"`}
       aria-pressed="${valUi.selectMode ? String(checked) : String(selected)}"
-      title="${esc(`#${id} · ${meta.label} · ${fmtEth(v.balanceEth, 4)} · ${fmtEffPct(v)} attestation efficiency`)}">
+      title="${esc(`#${id} · ${meta.label} · ${fmtEth(v.balanceEth, 4)} · ${formatParticipation(v)} vote efficiency`)}">
       ${valUi.selectMode ? `<input type="checkbox" class="vg-check" data-vg-check="${esc(id)}" ${checked ? "checked" : ""} aria-label="Select validator #${esc(id)}" tabindex="-1" />` : ""}
       <span class="vg-dot ${meta.tone}" title="${esc(meta.label)}" aria-label="${esc(meta.label)}"></span>
       <strong class="mono vg-id">#${esc(id)}</strong>
       ${meta.isActive ? "" : statusPill(v)}
       <span class="mono vg-bal">${esc(balance)}</span>
-      <span class="mono vg-eff">${esc(fmtEffPct(v))}</span>
+      <span class="mono vg-eff">${esc(formatParticipation(v))}</span>
     </div>`;
 }
 
@@ -1245,7 +1262,6 @@ function renderGroupDetail(snap, members) {
   const sum = (field) => members.reduce((acc, v) => acc + (Number(v[field]) || 0), 0);
   const effs = members.map((v) => v.effectivenessPct).filter(Number.isFinite);
   const avgEff = effs.length ? effs.reduce((a, b) => a + b, 0) / effs.length : null;
-  const minEff = effs.length ? Math.min(...effs) : null;
   const d24 = members.some((v) => Number.isFinite(v.delta24hEth)) ? sum("delta24hEth") : null;
   const d7 = members.some((v) => Number.isFinite(v.delta7dEth)) ? sum("delta7dEth") : null;
   const memberMetas = members.map((v) => validatorStatusMeta(v, snap.beacon));
@@ -1272,7 +1288,7 @@ function renderGroupDetail(snap, members) {
               offlineCount > 0
                 ? `<span class="pill red">${offlineCount}/${members.length} offline</span>`
                 : staleCount > 0
-                  ? `<span class="pill amber">Stale (node behind)</span>`
+                  ? `<span class="pill amber">Checks paused</span>`
                   : `<span class="pill ${activeCount === members.length ? "green" : "amber"}">${activeCount}/${members.length} active</span>`
             }
           </div>
@@ -1285,9 +1301,9 @@ function renderGroupDetail(snap, members) {
             <div class="card-sub mono">Effective: ${fmtNum(sum("effectiveBalanceEth"))} ${esc(sym)}</div>
           </div>
           <div class="val-kpi">
-            <div class="kpi-label">Avg Efficiency</div>
+            <div class="kpi-label">Avg Vote Efficiency</div>
             <div class="kpi-value val-kpi-value">${avgEff !== null ? `${avgEff.toFixed(1)}%` : "—"}</div>
-            <div class="card-sub mono">Lowest: ${minEff !== null ? `${minEff.toFixed(1)}%` : "—"}</div>
+            <div class="card-sub mono">${effs.length}/${members.length} with votes</div>
           </div>
           <div class="val-kpi val-kpi-delta">
             <div class="kpi-label">24h / 7d Delta</div>
@@ -1309,7 +1325,7 @@ function renderGroupDetail(snap, members) {
 
         <div class="table-wrap vg-members">
           <table>
-            <thead><tr><th>Validator</th><th>Status</th><th>Balance</th><th>Efficiency</th><th>24h</th></tr></thead>
+            <thead><tr><th>Validator</th><th>Status</th><th>Balance</th><th>Vote efficiency</th><th>24h</th></tr></thead>
             <tbody>
               ${members
                 .map(
@@ -1318,7 +1334,7 @@ function renderGroupDetail(snap, members) {
                   <td class="mono"><strong>#${esc(v.index)}</strong></td>
                   <td>${statusPill(v, snap.beacon)}</td>
                   <td class="mono">${fmtEth(v.balanceEth, 4)}</td>
-                  <td class="mono">${esc(fmtEffPct(v))}</td>
+                  <td class="mono">${esc(formatParticipation(v))}</td>
                   <td class="mono">${fmtSignedEth(v.delta24hEth)}</td>
                 </tr>`,
                 )
@@ -1400,11 +1416,14 @@ const REWARD_SEGMENTS = [
 ];
 
 function renderDailyRewards(ids = []) {
+  const useBalanceChanges = !state.sampleMode;
   const header = (extra = "") => `
     <div class="rw-head">
       <div>
-        <div class="kpi-label">Daily Rewards</div>
-        <div class="card-sub">Last 7 days · attestations, sync committee, block proposals, and tips & MEV</div>
+        <div class="kpi-label">${useBalanceChanges ? "Daily Balance Changes" : "Daily Rewards"}</div>
+        <div class="card-sub">${useBalanceChanges
+          ? "Last 7 days · observed changes adjusted for withdrawals, plus known tips &amp; MEV. Gaps may leave totals incomplete."
+          : "Last 7 days · recorded attestations, sync committee, block proposals, and tips &amp; MEV"}</div>
       </div>
       ${extra}
     </div>`;
@@ -1417,13 +1436,18 @@ function renderDailyRewards(ids = []) {
   const idSet = new Set(ids.map(String));
   const days = entry.days.map((d) => ({
     ...d,
-    syncGwei: Number(d.syncGwei) || 0,
-    proposalGwei: Number(d.proposalGwei) || 0,
+    ...(useBalanceChanges ? {
+      rewardGwei: d.balanceChangeGwei ?? 0,
+      epochs: Number.isFinite(d.balanceChangeGwei) ? 1 : 0,
+      idealGwei: 0,
+    } : {}),
+    syncGwei: useBalanceChanges ? 0 : Number(d.syncGwei) || 0,
+    proposalGwei: useBalanceChanges ? 0 : Number(d.proposalGwei) || 0,
     elGwei: Number(d.elGwei) || 0,
     sweptGwei: 0,
   }));
   if (!days.some((d) => d.epochs > 0 || d.syncGwei || d.proposals)) {
-    return `${header()}<div class="card-sub rw-empty">Waiting for completed epoch rewards from your Beacon API.</div>`;
+    return `${header()}<div class="card-sub rw-empty">${useBalanceChanges ? "Waiting for balance observations across two epochs." : "Waiting for reward data."}</div>`;
   }
   for (const w of state.snapshot?.beacon?.withdrawals || []) {
     if (!idSet.has(String(w.validatorIndex))) continue;
@@ -1445,7 +1469,8 @@ function renderDailyRewards(ids = []) {
   const missingEl = sumOf("proposalsMissingEl");
   const swept = sumOf("sweptGwei");
   const toBalance = att + sync + prop;
-  const effPct = ideal > 0 ? Math.max(0, (att / ideal) * 100) : null;
+  const voteCount = sumOf("voteCount");
+  const effPct = voteCount ? 100 * sumOf("voteFractionSum") / voteCount : ideal > 0 ? Math.max(0, (att / ideal) * 100) : null;
   const anyAmber = days.some((d) => d.epochs && (d.rewardGwei < 0 || (d.idealGwei > 0 && d.rewardGwei / d.idealGwei < 0.98)));
   const dayTotal = (d) => d.rewardGwei + d.syncGwei + d.proposalGwei + d.elGwei;
 
@@ -1484,10 +1509,11 @@ function renderDailyRewards(ids = []) {
       const dayEff = d.idealGwei > 0 ? d.rewardGwei / d.idealGwei : 1;
       const tipParts = [
         `${fullDate}${i === todayIdx ? " (so far)" : ""}`,
-        `${fmtSignedEth(toEth(dayTotal(d)))} total`,
-        d.epochs ? `Attestations ${fmtSignedEth(attEth)}${d.idealGwei > 0 ? ` (${(Math.max(0, dayEff) * 100).toFixed(1)}% of expected)` : ""}` : null,
+        useBalanceChanges && !d.epochs ? "No balance observations" : `${fmtSignedEth(toEth(dayTotal(d)))} total`,
+        d.epochs ? `${useBalanceChanges ? "Adjusted balance change" : "Attestations"} ${fmtSignedEth(attEth)}${d.idealGwei > 0 ? ` (${(Math.max(0, dayEff) * 100).toFixed(1)}% of expected)` : ""}` : null,
+        d.voteCount ? `Vote efficiency ${(100 * d.voteFractionSum / d.voteCount).toFixed(1)}% from ${fmtNum(d.voteCount)} reports` : null,
         d.syncGwei ? `Sync committee ${fmtSignedEth(toEth(d.syncGwei))}` : null,
-        d.proposals ? `${fmtNum(d.proposals)} block${d.proposals === 1 ? "" : "s"} proposed: ${fmtSignedEth(toEth(d.proposalGwei))} consensus` : null,
+        d.proposals ? `${fmtNum(d.proposals)} block${d.proposals === 1 ? "" : "s"} proposed${useBalanceChanges ? "" : ` · ${fmtSignedEth(toEth(d.proposalGwei))} consensus`}` : null,
         d.elGwei ? `Tips & MEV ${fmtSignedEth(toEth(d.elGwei))}` : null,
         d.proposalsMissingEl ? `Tips & MEV unknown for ${fmtNum(d.proposalsMissingEl)} block${d.proposalsMissingEl === 1 ? "" : "s"}` : null,
         d.missed ? `${fmtNum(d.missed)} missed attestation${d.missed === 1 ? "" : "s"}` : null,
@@ -1542,8 +1568,8 @@ function renderDailyRewards(ids = []) {
     <div class="rw-summary">
       <span><span class="mono rw-strong">${fmtSignedEth(toEth(toBalance))}</span> to validator balance</span>
       ${el > 0 ? `<span><span class="mono rw-strong rw-pink">${fmtSignedEth(toEth(el))}</span> tips & MEV</span>` : ""}
-      <span><span class="mono rw-strong">${effPct !== null ? `${effPct.toFixed(1)}%` : "—"}</span> attestation efficiency</span>
-      <span><span class="mono rw-strong ${missed ? "text-warn" : ""}">${fmtNum(missed)}</span> missed</span>
+      ${useBalanceChanges && !voteCount ? "" : `<span><span class="mono rw-strong">${effPct !== null ? `${effPct.toFixed(1)}%` : "—"}</span> vote efficiency</span>
+      <span><span class="mono rw-strong ${missed ? "text-warn" : ""}">${fmtNum(missed)}</span> missed</span>`}
     </div>`;
 
   const rpcConfigured = Boolean(state.snapshot?.settings?.executionRpcConfigured) || state.sampleMode;
@@ -1564,8 +1590,8 @@ function renderDailyRewards(ids = []) {
     <div class="rw-legend">
       <span class="rw-unit">${esc(sym)} per day</span>
       <div class="rw-legend-items">
-        ${legendSeg("ok", "Attestations")}
-        ${anyAmber ? legendSeg("missed", "Attestations below 98%") : ""}
+        ${legendSeg("ok", useBalanceChanges ? "Adjusted balance change" : "Attestations")}
+        ${anyAmber ? legendSeg("missed", useBalanceChanges ? "Decrease" : "Attestations below 98%") : ""}
         ${sync ? legendSeg("sync", "Sync committee") : ""}
         ${prop ? legendSeg("proposal", "Block proposals") : ""}
         ${el ? legendSeg("el", "Tips & MEV") : ""}
@@ -1646,7 +1672,7 @@ function renderProposalsCard(proposals = [], { showValidator = false, title = "B
       ? `<span class="pill gold">${upcoming.length === 1 ? "Upcoming" : `${upcoming.length} upcoming`}</span>`
       : "",
     proposedCount
-      ? `<span class="pill green mono">${fmtEth((clTotal + elTotal) / 1e9, 4)} · ${proposedCount} proposed</span>`
+      ? `<span class="pill green mono">${clTotal || elTotal ? `${fmtEth((clTotal + elTotal) / 1e9, 4)} recorded · ` : ""}${proposedCount} proposed</span>`
       : "",
   ]
     .filter(Boolean)
@@ -1683,7 +1709,7 @@ function renderProposalsCard(proposals = [], { showValidator = false, title = "B
                       ${showValidator ? `<td class="mono">#${esc(p.validatorIndex)}</td>` : ""}
                       <td class="card-sub">${esc(fmtShortTime(p.timestamp))}</td>
                       <td>${p.status === "proposed" ? `<span class="pill green">Proposed</span>` : `<span class="pill red">Missed</span>`}</td>
-                      <td class="mono">${p.status === "proposed" ? (Number.isFinite(p.clRewardGwei) ? fmtEth(p.clRewardGwei / 1e9, 5) : `<span class="card-sub">Pricing…</span>`) : "—"}</td>
+                      <td class="mono">${p.status === "proposed" ? (Number.isFinite(p.clRewardGwei) ? fmtEth(p.clRewardGwei / 1e9, 5) : "—") : "—"}</td>
                       <td>${elCell(p)}</td>
                       <td>${builtBy(p)}</td>
                     </tr>`,
@@ -2238,6 +2264,19 @@ function renderWithdrawalsCard(
   `;
 }
 
+function renderPollingNotice(beacon) {
+  if (!beacon?.pollingPaused) return "";
+  const pressure = {
+    host: "Host memory is low. Waiting for available RAM to recover.",
+    consensus: "Beacon memory use is high. Waiting for it to fall.",
+    recovering: "Memory is recovering. Checks resume after a minute of healthy readings.",
+  }[beacon.memoryPressure];
+  const reason = pressure || (beacon.cooldownUntil
+    ? `Beacon API request failed. Next check after ${esc(fmtShortTime(beacon.cooldownUntil))}.`
+    : "Waiting for the beacon node to sync and report a healthy head and finality.");
+  return `<div class="banner warn"><div><strong>Validator checks paused.</strong> ${reason} Any balances shown are cached.</div></div>`;
+}
+
 function renderCockpit(snap) {
   const beacon = snap.beacon || {};
   const prom = snap.prometheus || {};
@@ -2261,6 +2300,7 @@ function renderCockpit(snap) {
   const nextProposal = (beacon.proposals || []).find((p) => p.status === "scheduled");
 
   return `
+    ${renderPollingNotice(beacon)}
     ${
       unackedAlerts.length
         ? `<div class="banner ${
@@ -2325,10 +2365,10 @@ function renderCockpit(snap) {
 
     <section class="kpi-grid">
       <div class="card">
-        <div class="kpi-label">Fleet Efficiency</div>
+        <div class="kpi-label">Fleet Vote Efficiency</div>
         <div class="kpi-value">${avgEff !== null ? `${avgEff}%` : "—"}</div>
         <div class="kpi-foot">
-          <span>${validators.length} watched validator${validators.length === 1 ? "" : "s"}</span>
+          <span>${effVals.length}/${validators.length} with vote data</span>
           ${
             syncCount > 0
               ? `<span class="pill sky">Sync Committee (${syncCount})</span>`
@@ -2338,7 +2378,7 @@ function renderCockpit(snap) {
       </div>
 
       <div class="card">
-        <div class="kpi-label">Total Staked Balance</div>
+        <div class="kpi-label">Total Staked Balance${beacon.balancesAsOf ? ` · ${esc(fmtShortTime(beacon.balancesAsOf))}` : ""}</div>
         <div class="kpi-value">${validators.length ? fmtEth(totalBalance, 4) : "—"}</div>
         <div class="kpi-foot kpi-foot-stack">
           <span>24h: <strong class="mono">${has24h ? fmtSignedEth(total24h) : "—"}</strong></span>
@@ -2358,7 +2398,7 @@ function renderCockpit(snap) {
               : `<span>CL peers: ${fmtNum(prom.consensus?.peers)}</span><span class="dot-sep dot-sep-tight" aria-hidden="true">·</span><span>EL peers: ${fmtNum(prom.execution?.peers)}</span>`;
         return `
       <div class="card">
-        <div class="kpi-label">Node Sync &amp; Peers</div>
+        <div class="kpi-label">Node Sync &amp; Peers${beacon.node?.syncSource === "prometheus" ? " · Prometheus" : ""}</div>
         <div class="kpi-value ${valClass}">${esc(syncInfo.kpi)}</div>
         <div class="kpi-foot mono">
           ${footHtml}
@@ -2385,7 +2425,7 @@ function renderCockpit(snap) {
       <div class="card-header">
         <div>
           <h2 class="card-title">Validator Watchlist &amp; 32-Epoch Attestation Ribbon</h2>
-          <div class="card-sub">Click any validator row to open its full attestation ledger, rewards, and withdrawal profile.</div>
+          <div class="card-sub">Efficiency uses observed source, target and head votes. Activity-only checks are excluded.</div>
         </div>
         <button class="btn btn-sm" data-nav="validators">Manage Watchlist</button>
       </div>
@@ -2401,7 +2441,7 @@ function renderCockpit(snap) {
                     <th>Balance / Eff.</th>
                     <th>Type</th>
                     <th>Next Sweep</th>
-                    <th>Efficiency</th>
+                    <th>Vote efficiency</th>
                     <th>Recent 32 Epochs</th>
                     <th>24h Delta</th>
                   </tr>
@@ -2420,7 +2460,7 @@ function renderCockpit(snap) {
                       <td class="mono">${fmtEth(v.balanceEth, 4)} <span class="card-sub">/ ${fmtNum(v.effectiveBalanceEth)}</span></td>
                       <td><span class="pill ${v.withdrawalType?.code === "0x02" ? "gold" : ""}">${esc(v.withdrawalType?.code || "—")}</span></td>
                       <td>${renderNextSweepCell(v.nextSweep)}</td>
-                      <td class="mono">${v.effectivenessPct !== null ? `${v.effectivenessPct.toFixed(1)}%` : "—"}</td>
+                      <td class="mono">${formatParticipation(v)}</td>
                       <td>${renderAttestationRibbon(v.attestations)}</td>
                       <td class="mono">${fmtSignedEth(v.delta24hEth)}</td>
                     </tr>`,
@@ -2429,6 +2469,7 @@ function renderCockpit(snap) {
                 </tbody>
               </table>
             </div>`
+          : beacon.pollingPaused ? `<div class="card-sub">Waiting for fresh validator data.</div>`
           : `<div class="card-sub">No validators tracked yet. Add validator indices or <code>0x</code> pubkeys under <strong>Validators</strong> and connect your read-only Beacon API (<code>:5052</code>) in <strong>Setup</strong>.</div>`
       }
     </section>
@@ -2561,7 +2602,7 @@ function getLedgerKey(validatorIndex, filter = state.ledgerFilter) {
 function matchesLedgerFilter(record, filter) {
   if (!record) return false;
   if (filter === "missed") return record.status === "missed";
-  if (filter === "issues") return record.status === "missed" || record.status === "suboptimal";
+  if (filter === "issues") return record.status === "missed" || record.status === "suboptimal" || record.status === "inactive";
   return true;
 }
 
@@ -2644,9 +2685,12 @@ function getLedgerDisplayData(active) {
     }
     let addedNew = 0;
     for (const r of liveRecent) {
-      if (matchesLedgerFilter(r, filter) && !byEpoch.has(Number(r.epoch))) {
-        byEpoch.set(Number(r.epoch), r);
-        addedNew += 1;
+      const epoch = Number(r.epoch);
+      if (matchesLedgerFilter(r, filter)) {
+        if (!byEpoch.has(epoch)) addedNew += 1;
+        byEpoch.set(epoch, r);
+      } else {
+        byEpoch.delete(epoch);
       }
     }
     const records = [...byEpoch.values()].sort((a, b) => Number(b.epoch) - Number(a.epoch));
@@ -2663,7 +2707,7 @@ function getLedgerDisplayData(active) {
   }
 
   const fallbackRecords = liveRecent.filter((r) => matchesLedgerFilter(r, filter));
-  const fallbackIssues = liveRecent.filter((r) => r.status === "missed" || r.status === "suboptimal").length;
+  const fallbackIssues = liveRecent.filter((r) => r.status === "missed" || r.status === "suboptimal" || r.status === "inactive").length;
   const fallbackMissed = liveRecent.filter((r) => r.status === "missed").length;
   return {
     records: fallbackRecords,
@@ -2678,6 +2722,12 @@ function getLedgerDisplayData(active) {
 }
 
 function renderValidatorDetailRegion(snap) {
+  const notice = renderPollingNotice(snap.beacon);
+  if (notice && !snap.beacon.validators?.length) return notice;
+  return notice + renderValidatorDetails(snap);
+}
+
+function renderValidatorDetails(snap) {
   const allValidators = snap.beacon?.validators || [];
   const withdrawals = snap.beacon?.withdrawals || [];
 
@@ -2758,9 +2808,9 @@ function renderValidatorDetailRegion(snap) {
               <div class="card-sub mono">Effective: ${fmtNum(active.effectiveBalanceEth)} ${esc(getCurrencySymbol())}</div>
             </div>
             <div class="val-kpi">
-              <div class="kpi-label">Efficiency (32 ep)</div>
-              <div class="kpi-value val-kpi-value">${active.effectivenessPct !== null ? `${active.effectivenessPct.toFixed(1)}%` : "—"}</div>
-              <div class="card-sub mono">Missed streak: ${active.consecutiveMisses}</div>
+              <div class="kpi-label">Vote Efficiency</div>
+              <div class="kpi-value val-kpi-value">${formatParticipation(active)}</div>
+              <div class="card-sub mono">${active.voteEpochCount ?? active.attestations.length}/32 epochs · ${["unknown", "stale"].includes(active.liveness) ? "—" : active.consecutiveMisses} ${active.participationSource === "liveness" ? "inactive" : "missed"}</div>
             </div>
             <div class="val-kpi val-kpi-delta">
               <div class="kpi-label">24h / 7d Delta</div>
@@ -2793,7 +2843,10 @@ function renderValidatorDetailRegion(snap) {
               <div class="card-sub">${
                 snap.beacon?.node?.headStale
                   ? `<span class="text-warn">Beacon node head is at epoch ${fmtNum(snap.beacon.node.currentEpoch)} (${fmtNum(Math.max(0, (snap.beacon.clock?.epoch || 0) - snap.beacon.node.currentEpoch))} epochs behind network clock) — newer epochs appear once the node catches up.</span>`
-                  : "Retains up to 7 days of epoch rewards locally (newest first)."
+                  : snap.sample ? "Sample rewards and vote history."
+                  : active.participationSource === "prometheus"
+                    ? "Prysm votes via Prometheus · weights 14/26/14. Net change includes all balance movements between reports, including withdrawals."
+                    : "Waiting for fresh Prysm vote metrics. Check VC_METRICS_URL and account metrics. Activity checks alone cannot measure vote efficiency."
               }</div>
             </div>
             ${renderAttestationRibbon(active.attestations)}
@@ -2802,7 +2855,7 @@ function renderValidatorDetailRegion(snap) {
             const ledger = getLedgerDisplayData(active);
             const hasAny = ledger.totalAll > 0 || (active.attestations || []).length > 0;
             if (!hasAny) {
-              return `<div class="card-sub">Waiting for completed epoch attestation rewards from your Beacon API.</div>`;
+              return `<div class="card-sub">Waiting for participation data from your Beacon API.</div>`;
             }
             return `
               <div class="ledger-controls">
@@ -2818,14 +2871,14 @@ function renderValidatorDetailRegion(snap) {
                   ? `<div class="table-wrap ledger-scroll">
                       <table class="ledger-table">
                         <thead>
-                          <tr><th>Epoch</th><th>Outcome</th><th>Source</th><th>Target</th><th>Head</th><th>Efficiency</th><th>Reward</th></tr>
+                          <tr><th>Epoch</th><th>Outcome</th><th>Source</th><th>Target</th><th>Head</th><th>Efficiency</th><th>${snap.sample ? "Reward" : "Net change"}</th></tr>
                         </thead>
                         <tbody>
                           ${ledger.records
                             .map((a) => {
                               const eff = computeEpochEfficiencyClient(a);
                               const pillClass =
-                                a.status === "optimal"
+                                a.status === "optimal" || a.status === "live"
                                   ? "green"
                                   : a.status === "suboptimal"
                                     ? "amber"
@@ -2842,7 +2895,7 @@ function renderValidatorDetailRegion(snap) {
                               <td>${formatVoteMark(a.targetHit)}</td>
                               <td>${formatVoteMark(a.headHit)}</td>
                               <td class="mono">${eff !== null ? `${eff.toFixed(1)}%` : "—"}</td>
-                              <td class="mono">${fmtNum(a.rewardGwei)} Gwei</td>
+                              <td class="mono">${ledgerAmount(a)}</td>
                             </tr>`;
                             })
                             .join("")}
@@ -3228,7 +3281,7 @@ function renderNode(snap) {
         })}
         <div class="node-kpis">
           ${nodeKpi(
-            "Head slot",
+            beacon.node?.syncSource === "prometheus" ? "Head slot · Prometheus" : "Head slot",
             fmtNum(headSlot),
             isNum(slotLag)
               ? slotLag === 0
@@ -3374,7 +3427,7 @@ function renderAlerts(snap) {
           <input class="rule-num" type="number" name="nodeUnreachablePolls" min="1" max="20" value="${esc(rules.nodeUnreachablePolls ?? 3)}" />
         </div>
         <div class="rule-row">
-          <label class="rule-check"><input type="checkbox" name="missedAttestationsEnabled" ${rules.missedAttestationsEnabled ? "checked" : ""}/> Consecutive missed attestations</label>
+          <label class="rule-check"><input type="checkbox" name="missedAttestationsEnabled" ${rules.missedAttestationsEnabled ? "checked" : ""}/> Consecutive missed attestations or inactive checks</label>
           <input class="rule-num" type="number" name="missedAttestationsStreak" min="1" max="32" value="${esc(rules.missedAttestationsStreak ?? 2)}" />
         </div>
         <div class="rule-row">
@@ -3482,6 +3535,7 @@ function renderSetup(snap) {
         <div class="field">
           <label>Beacon REST API URL (e.g. <code>http://100.64.0.10:5052</code>)</label>
           <input type="url" id="input-beacon-url" value="${esc(settings.beaconApiUrl || "")}" placeholder="http://100.64.0.10:5052" />
+          <div class="card-sub">PocketWatch reads Prysm votes and balances automatically from Prometheus. Set <code>VC_METRICS_URL</code> to the validator client metrics endpoint in Pockets. Beacon reward requests are disabled.</div>
         </div>
         <div style="display:flex;align-items:flex-end;gap:8px">
           <button class="btn btn-gold" type="submit">Save &amp; Connect</button>
@@ -3493,7 +3547,7 @@ function renderSetup(snap) {
       <div class="card-header">
         <div>
           <h2 class="card-title">Execution Client RPC (Optional, Read-Only)</h2>
-          <div class="card-sub">Adds tips &amp; MEV to block proposals. PocketWatch only ever calls <code>eth_chainId</code>, <code>eth_getBlockByNumber</code>, and <code>eth_getBlockReceipts</code>, and only for blocks your validators propose.</div>
+          <div class="card-sub">Tracks withdrawals using execution blocks and adds tips &amp; MEV to your proposals. PocketWatch checks the chain ID and block timestamps, and falls back to Beacon blocks if withdrawal data is unavailable or inconsistent. Only proposal pricing needs transaction details or receipts.</div>
         </div>
         <span id="exec-rpc-status">${settings.executionRpcConfigured ? `<span class="pill">Configured</span>` : `<span class="pill">Not connected</span>`}</span>
       </div>

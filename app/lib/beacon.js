@@ -19,20 +19,20 @@ const MAINNET_GENESIS_TIME = 1606824023;
 const DEFAULT_TIMEOUT_MS = 8000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_BLOCK_PROPOSAL_RATE = 0.99;
-const SWEEP_CURSOR_REFRESH_MS = 60 * 1000;
-const SWEEP_CURSOR_APPROACHING_REFRESH_MS = 15 * 1000;
-const REGISTRY_PROBE_TTL_MS = 6 * 3600 * 1000;
+const SWEEP_CURSOR_REFRESH_MS = 180 * 1000;
+const SWEEP_CURSOR_APPROACHING_REFRESH_MS = 60 * 1000;
+const REGISTRY_PROBE_TTL_MS = 12 * 3600 * 1000;
 const REGISTRY_PROBE_RETRY_MS = 15 * 60 * 1000;
 const REGISTRY_PROBE_WAIT_MS = 2500;
-const GLOBAL_REGISTRY_SAMPLE_TARGET = 320;
+const GLOBAL_REGISTRY_SAMPLE_TARGET = 120;
 const GLOBAL_DENSITY_BINS = 16;
 const LOCAL_ARC_MAX_DISTANCE = 65_536;
 const LOCAL_ARC_EXACT_MAX_DISTANCE = 240;
-const LOCAL_ARC_SAMPLE_TARGET = 120;
+const LOCAL_ARC_SAMPLE_TARGET = 40;
 const LOCAL_ARC_SAMPLE_TTL_MS = 2 * 60 * 1000;
 const LOCAL_ARC_EXACT_TTL_MS = 5 * 60 * 1000;
-const LOCAL_ARC_RETRY_MS = 15 * 1000;
-const LOCAL_ARC_MAX_VALIDATORS = 3;
+const LOCAL_ARC_RETRY_MS = 120 * 1000;
+const LOCAL_ARC_MAX_VALIDATORS = 1;
 const LOCAL_ARC_WAIT_MS = 1500;
 const SWEEP_PAYLOAD_OBS_TTL_MS = 30 * 60 * 1000;
 const SWEEP_PAYLOAD_OBS_MAX = 12;
@@ -40,9 +40,8 @@ const CURSOR_HISTORY_TTL_MS = 60 * 60 * 1000;
 const CURSOR_HISTORY_MAX = 16;
 const NEAR_HORIZON_BLOCKS = 600;
 const SWEEP_APPROACHING_ETA_SECONDS = 30 * 60;
-const ATTESTATION_BACKFILL_WINDOW_EPOCHS = 32;
-const ATTESTATION_BACKFILL_PER_POLL = 6;
-const UNFETCHABLE_REWARD_EPOCHS_MAX = 256;
+const MIN_COOLDOWN_MS = 60_000;
+const MAX_COOLDOWN_MS = 30 * 60_000;
 const COARSE_REGISTRY_PROBES = [
   0, 16, 64, 256, 1024, 4096, 16384, 65536, 150000, 300000, 500000, 750000,
   1000000, 1250000, 1500000, 1750000, 2000000, 2250000, 2500000, 3000000,
@@ -305,7 +304,7 @@ export function classifyAttestationReward(row, { inInactivityLeak = false } = {}
 }
 
 export function computeEpochEfficiency(row) {
-  if (!row) return null;
+  if (!row || row.livenessOnly) return null;
   if (row.status === "leak" || row.status === "unknown") return null;
   if (row.status === "missed") return 0;
   if (Number.isFinite(row.idealRewardGwei) && row.idealRewardGwei > 0) {
@@ -315,11 +314,16 @@ export function computeEpochEfficiency(row) {
   if (Number.isFinite(row.efficiencyPct)) {
     return Math.max(0, Math.min(100, Math.round(row.efficiencyPct * 10) / 10));
   }
+  return Math.round(voteFraction(row) * 1000) / 10;
+}
+
+// Aggregate unrounded protocol weights before rounding the displayed percentage.
+export function voteFraction(row) {
   const weightSum =
     (row.sourceHit ? TIMELY_SOURCE_WEIGHT : 0) +
     (row.targetHit ? TIMELY_TARGET_WEIGHT : 0) +
     (row.headHit ? TIMELY_HEAD_WEIGHT : 0);
-  return Math.round((weightSum / TOTAL_ATTESTATION_WEIGHT) * 1000) / 10;
+  return weightSum / TOTAL_ATTESTATION_WEIGHT;
 }
 
 export function computeEffectiveness(attestationHistory = []) {
@@ -327,7 +331,7 @@ export function computeEffectiveness(attestationHistory = []) {
   let pctSum = 0;
   let count = 0;
   for (const row of attestationHistory) {
-    const eff = computeEpochEfficiency(row);
+    const eff = row?.voteSource === "prometheus" ? voteFraction(row) * 100 : computeEpochEfficiency(row);
     if (eff === null) continue;
     pctSum += eff;
     count += 1;
@@ -343,7 +347,9 @@ function sumWithdrawalsBetween(withdrawals, prev, curr) {
   for (const w of withdrawals) {
     const amount = Number(w.amountGwei || 0);
     if (!Number.isFinite(amount) || amount <= 0) continue;
-    if (hasEpochs && Number.isFinite(w.epoch)) {
+    if ([prev.slot, curr.slot, w.slot].every(Number.isSafeInteger)) {
+      if (w.slot > prev.slot && w.slot <= curr.slot) total += amount;
+    } else if (hasEpochs && Number.isFinite(w.epoch)) {
       if (w.epoch > prev.epoch && w.epoch <= curr.epoch) {
         total += amount;
       }
@@ -357,7 +363,7 @@ function sumWithdrawalsBetween(withdrawals, prev, curr) {
   return total;
 }
 
-function computeWindowEarnings(balanceHistory, startIndex, effectiveBalanceGwei, withdrawals = []) {
+export function computeWindowEarnings(balanceHistory, startIndex, effectiveBalanceGwei, withdrawals = []) {
   let earnedGwei = 0;
   let coveredHours = 0;
 
@@ -1213,20 +1219,89 @@ export function estimateValidatorNextSweep({
   };
 }
 
+function createMemoryGuard() {
+  const gib = 1024 ** 3;
+  let host = false;
+  let highRss = false;
+  let recoveringSince = null;
+  let lastCheck = null;
+  return ({ rss, available, total }, now) => {
+    const fraction = total > 0 && available != null && available <= total ? available / total : null;
+    if (fraction !== null && fraction <= 0.10) host = true;
+    if (rss >= 16 * gib) highRss = true;
+    if (!host && !highRss) return null;
+    // Missing samples cannot clear a previous high reading.
+    const healthy = (!host || fraction >= 0.15) && (!highRss || (rss > 0 && rss <= 14 * gib));
+    if (!healthy || now - lastCheck > 45_000) recoveringSince = null;
+    lastCheck = now;
+    if (healthy) {
+      recoveringSince ??= now;
+      if (now - recoveringSince >= 60_000) {
+        host = highRss = false;
+        recoveringSince = null;
+        return null;
+      }
+      return "recovering";
+    }
+    return host ? "host" : "consensus";
+  };
+}
+
+function metricFinality(signals, headSlot, spec) {
+  const { head, finalized, processedFinalized, justified } = signals;
+  // Prysm's justified checkpoint describes the processed state. Only combine
+  // it with head finality for a nearby head in the same epoch.
+  if (![head, finalized, justified].every((n) => Number.isSafeInteger(n) && n > 0) ||
+      head > headSlot || headSlot - head > 3 ||
+      Math.floor(head / spec.slotsPerEpoch) !== Math.floor(headSlot / spec.slotsPerEpoch) ||
+      (processedFinalized != null && processedFinalized !== finalized) ||
+      finalized > justified || justified > Math.floor(head / spec.slotsPerEpoch)) return null;
+  return { data: { finalized: { epoch: finalized }, current_justified: { epoch: justified } } };
+}
+
+function healthyMetricHead(signals, genesis, spec, now) {
+  if (!genesis || !spec || !signals.advancing) return false;
+  const { head, clockSlot, sampledAt, justified, finalized } = signals;
+  const age = now / 1000 - sampledAt;
+  if (!Number.isFinite(age) || age < -2 || age > 30 || !Number.isSafeInteger(clockSlot) ||
+      !metricFinality(signals, head, spec)) return false;
+  const clock = computeClockPosition(genesis, now, spec);
+  const sampleSlot = Math.floor((sampledAt - genesis) / spec.secondsPerSlot);
+  return head <= clockSlot && clockSlot - head <= 2 && Math.abs(sampleSlot - clockSlot) <= 2 &&
+    head <= clock.slot && clock.slot - head <= 3 && Math.floor(head / spec.slotsPerEpoch) === clock.epoch &&
+    justified - finalized <= 2 && clock.epoch - finalized <= 4;
+}
+
 export function createBeaconClient({
   store,
   fetchImpl = fetchBeacon,
   execution = null,
+  beaconSignals = null,
+  validatorCommittee = null,
+  validatorPerformance = null,
   nowImpl = () => Date.now(),
 } = {}) {
   let cachedBaseUrl = null;
   let cachedGenesisTime = null;
   let cachedSpec = null;
-  let lastRewardsPollKey = null;
-  let lastSyncRewardSlot = null;
+  let chainIdKnown = false;
+  let lastParticipationEpoch = null;
+  let cachedDuties = null;
+  let cachedCommittee = null;
+  let retryCommitteeAt = 0;
+  let retryDutiesAt = 0;
+  let cachedVersion = null;
+  let cachedValidators = [];
+  let validatorRead = null;
+  let memoryGuard = createMemoryGuard();
+  let confirmedHead = null;
+  let optionalAllowed = false;
+  let cooldownUntil = 0;
+  let cooldownMs = 0;
+  let requestQueue = Promise.resolve();
+  let lastPerformanceEpoch = null;
   let lastExecutionRpcUrl = null;
   let lastObservedHeadSlot = null;
-  let lastDutyEpoch = null;
   let cachedSweepCursor = null;
   let lastSweepCursorAttemptMs = 0;
   let cachedRegistryProfile = null;
@@ -1240,17 +1315,28 @@ export function createBeaconClient({
   const localArcInFlight = new Map();
   const localArcLastAttemptMs = new Map();
   const lastObservedBalanceByIndex = new Map();
-  const unfetchableRewardEpochs = new Set();
 
   function resetCachesForUrl(baseUrl) {
     if (baseUrl !== cachedBaseUrl) {
       cachedBaseUrl = baseUrl;
       cachedGenesisTime = null;
       cachedSpec = null;
-      lastRewardsPollKey = null;
-      lastSyncRewardSlot = null;
+      chainIdKnown = false;
+      lastParticipationEpoch = null;
+      cachedDuties = null;
+      cachedCommittee = null;
+      retryCommitteeAt = 0;
+      retryDutiesAt = 0;
+      cachedVersion = null;
+      cachedValidators = [];
+      validatorRead = null;
+      memoryGuard = createMemoryGuard();
+      confirmedHead = null;
+      optionalAllowed = false;
+      cooldownUntil = 0;
+      cooldownMs = 0;
+      lastPerformanceEpoch = null;
       lastObservedHeadSlot = null;
-      lastDutyEpoch = null;
       cachedSweepCursor = null;
       lastSweepCursorAttemptMs = 0;
       cachedRegistryProfile = null;
@@ -1264,39 +1350,60 @@ export function createBeaconClient({
       localArcInFlight.clear();
       localArcLastAttemptMs.clear();
       lastObservedBalanceByIndex.clear();
-      unfetchableRewardEpochs.clear();
     }
   }
 
-  async function probeValidatorBatches(baseUrl, ids, concurrency = 4) {
+  function canQuery(baseUrl = cachedBaseUrl) {
+    return optionalAllowed && baseUrl === cachedBaseUrl && nowImpl() >= cooldownUntil;
+  }
+
+  function coolDown() {
+    confirmedHead = null;
+    const now = nowImpl();
+    if (now < cooldownUntil) return;
+    if (now - cooldownUntil > MAX_COOLDOWN_MS) cooldownMs = 0;
+    cooldownMs = Math.min(MAX_COOLDOWN_MS, Math.max(MIN_COOLDOWN_MS, cooldownMs * 2));
+    cooldownUntil = now + cooldownMs;
+  }
+
+  // A client timeout doesn't guarantee that the node stopped work. Serialize even
+  // detached sweep probes and recheck health before each queued request starts.
+  function fetchOptional(url, options) {
+    const baseUrl = cachedBaseUrl;
+    const run = async () => {
+      if (!canQuery(baseUrl) || store.getEffectiveBeaconUrl() !== baseUrl || !url.startsWith(baseUrl + "/")) {
+        throw new Error("Beacon requests paused");
+      }
+      try {
+        const result = await fetchImpl(url, options);
+        if (result?.execution_optimistic === true) {
+          throw new Error("Beacon response is execution optimistic");
+        }
+        return result;
+      } catch (err) {
+        if (cachedBaseUrl === baseUrl &&
+            (!err.status || err.status === 408 || err.status === 429 || err.status >= 500)) {
+          coolDown();
+        }
+        throw err;
+      }
+    };
+    const result = requestQueue.then(run);
+    requestQueue = result.catch(() => {});
+    return result;
+  }
+
+  async function probeValidatorBatches(baseUrl, ids) {
     const unique = [...new Set(ids.filter((n) => Number.isInteger(n) && n >= 0))].sort(
       (a, b) => a - b,
     );
-    if (unique.length === 0) return { valid: true, items: [] };
-    const batches = [];
+    const items = [];
     for (let i = 0; i < unique.length; i += 40) {
-      batches.push(unique.slice(i, i + 40));
+      const res = await probeValidatorBatch(baseUrl, unique.slice(i, i + 40));
+      if (!res.valid) return { valid: false, items: [] };
+      items.push(...res.items);
     }
-    const results = new Array(batches.length);
-    let nextIdx = 0;
-    let failed = false;
-    const workerCount = Math.min(Math.max(1, concurrency), batches.length);
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (!failed) {
-        const idx = nextIdx;
-        nextIdx += 1;
-        if (idx >= batches.length) break;
-        const res = await probeValidatorBatch(baseUrl, batches[idx]);
-        if (!res.valid) {
-          failed = true;
-          return;
-        }
-        results[idx] = res;
-      }
-    });
-    await Promise.all(workers);
-    if (failed) return { valid: false, items: [] };
-    return { valid: true, items: results.flatMap((r) => r?.items || []) };
+    return { valid: true, items };
   }
 
   async function probeValidatorBatch(baseUrl, ids) {
@@ -1306,7 +1413,7 @@ export function createBeaconClient({
     if (unique.length === 0) return { valid: false, presentSet: new Set(), items: [] };
     const requestedSet = new Set(unique);
     const query = unique.map((id) => `id=${id}`).join("&");
-    const res = await fetchImpl(`${baseUrl}/eth/v1/beacon/states/head/validators?${query}`);
+    const res = await fetchOptional(`${baseUrl}/eth/v1/beacon/states/head/validators?${query}`);
     const data = Array.isArray(res?.data) ? res.data : null;
     if (!data) return { valid: false, presentSet: new Set(), items: [] };
     const presentSet = new Set();
@@ -1323,7 +1430,7 @@ export function createBeaconClient({
 
   async function probeSingleValidatorExists(baseUrl, id) {
     try {
-      const res = await fetchImpl(`${baseUrl}/eth/v1/beacon/states/head/validators/${id}`);
+      const res = await fetchOptional(`${baseUrl}/eth/v1/beacon/states/head/validators/${id}`);
       const returnedIdx = Number(res?.data?.index);
       return Number.isInteger(returnedIdx) && returnedIdx === id;
     } catch (err) {
@@ -1377,7 +1484,8 @@ export function createBeaconClient({
     let batchBracketSucceeded = false;
     try {
       const coarse = await probeValidatorBatch(baseUrl, COARSE_REGISTRY_PROBES);
-      if (coarse.valid && coarse.presentSet.has(0)) {
+      if (!coarse.valid) return null;
+      if (coarse.presentSet.has(0)) {
         for (const id of COARSE_REGISTRY_PROBES) {
           if (coarse.presentSet.has(id)) {
             lo = id;
@@ -1476,7 +1584,7 @@ export function createBeaconClient({
     for (let k = 0; k < sampleTarget; k += 1) {
       sampleIds.push(Math.min(maxSampleIdx, Math.floor(((k + 0.5) * sampleSpan) / sampleTarget)));
     }
-    const batchRes = await probeValidatorBatches(baseUrl, sampleIds, 4);
+    const batchRes = await probeValidatorBatches(baseUrl, sampleIds);
     if (!batchRes.valid) return null;
     const sampleItems = batchRes.items;
     if (sampleItems.length === 0) return null;
@@ -1515,7 +1623,7 @@ export function createBeaconClient({
       densityBins,
       sampleSize: sampleItems.length,
       cycleDurationSeconds: cycle?.cycleDurationSeconds ?? null,
-      sampledAt: new Date().toISOString(),
+      sampledAt: new Date(nowImpl()).toISOString(),
       confidence: sampleItems.length >= 64 ? "high" : "medium",
     };
   }
@@ -1533,7 +1641,7 @@ export function createBeaconClient({
     if (!Number.isInteger(indexDistance) || indexDistance <= 0) return null;
 
     const span = indexDistance - 1;
-    const sampledAtMs = Date.now();
+    const sampledAtMs = nowImpl();
     if (span === 0) {
       return {
         exact: true,
@@ -1557,7 +1665,7 @@ export function createBeaconClient({
         allIds.push((cursorIndex + k) % effectiveTotal);
       }
       const safeIds = allIds.filter((id) => maxSafeIdx < 0 || id <= maxSafeIdx);
-      const res = await probeValidatorBatches(baseUrl, safeIds, 4).catch(() => ({
+      const res = await probeValidatorBatches(baseUrl, safeIds).catch(() => ({
         valid: false,
         items: [],
       }));
@@ -1608,7 +1716,7 @@ export function createBeaconClient({
     }
     if (sampleIds.length === 0) return null;
 
-    const res = await probeValidatorBatches(baseUrl, sampleIds, 3).catch(() => ({
+    const res = await probeValidatorBatches(baseUrl, sampleIds).catch(() => ({
       valid: false,
       items: [],
     }));
@@ -1741,21 +1849,20 @@ export function createBeaconClient({
     }
     if (current.length > 0) batches.push(current);
 
-    const responses = await Promise.all(
-      batches.map((batch) => {
-        const query = batch.map((id) => `id=${encodeURIComponent(id)}`).join("&");
-        return fetchImpl(`${baseUrl}/eth/v1/beacon/states/head/validators?${query}`);
-      }),
-    );
-    return responses.flatMap((res) => res?.data || []);
+    const validators = [];
+    for (const batch of batches) {
+      const query = batch.map((id) => `id=${encodeURIComponent(id)}`).join("&");
+      const res = await fetchOptional(`${baseUrl}/eth/v1/beacon/states/head/validators?${query}`);
+      validators.push(...(res?.data || []));
+    }
+    return validators;
   }
 
-  // Fill in rewards for proposed blocks: exact consensus reward from the Beacon API, plus
-  // execution-layer tips/MEV from the optional read-only execution RPC. Work per poll is
-  // bounded and failures back off exponentially so a flaky node is never hammered.
-  async function enrichProposalRewards(baseUrl, scannedBlockSlots = new Set()) {
+  // Price tips and MEV via the execution client. Only fetch block metadata
+  // when absent from the existing proposal record.
+  async function enrichProposalRewards(baseUrl, scannedBlockSlots) {
     const proposals = store.getState().history.proposals || [];
-    const now = Date.now();
+    const now = nowImpl();
     const backoff = (attempts) => now + 60_000 * 2 ** Math.min(attempts, 6);
     const due = (nextAt) => !nextAt || now >= nextAt;
 
@@ -1770,40 +1877,26 @@ export function createBeaconClient({
       lastExecutionRpcUrl = elUrl;
     }
 
-    let beaconBudget = 3;
+    let beaconBudget = 1;
     for (const p of proposals) {
-      if (beaconBudget <= 0) break;
+      if (beaconBudget <= 0 || !canQuery()) break;
       if (p.status !== "proposed") continue;
-      const needsCl = p.clRewardGwei === undefined && (p.clAttempts || 0) < 8 && due(p.clNextTryAt);
       const needsBlock =
         Boolean(elUrl) &&
         !p.blockNumber &&
         !scannedBlockSlots.has(p.slot) &&
         (p.blockAttempts || 0) < 8 &&
         due(p.blockNextTryAt);
-      if (!needsCl && !needsBlock) continue;
+      if (!needsBlock) continue;
       beaconBudget -= 1;
       const patch = { slot: p.slot, validatorIndex: p.validatorIndex };
-      if (needsCl) {
-        try {
-          const res = await fetchImpl(`${baseUrl}/eth/v1/beacon/rewards/blocks/${p.slot}`);
-          const total = Number(res?.data?.total);
-          if (!Number.isFinite(total)) throw new Error("No block reward data");
-          patch.clRewardGwei = total;
-        } catch {
-          patch.clAttempts = (p.clAttempts || 0) + 1;
-          patch.clNextTryAt = backoff(patch.clAttempts);
-        }
-      }
-      if (needsBlock) {
-        try {
-          const info = extractExecutionBlockInfo(await fetchImpl(`${baseUrl}/eth/v2/beacon/blocks/${p.slot}`));
-          if (!info.blockNumber) throw new Error("No execution payload");
-          Object.assign(patch, info);
-        } catch {
-          patch.blockAttempts = (p.blockAttempts || 0) + 1;
-          patch.blockNextTryAt = backoff(patch.blockAttempts);
-        }
+      try {
+        const info = extractExecutionBlockInfo(await fetchOptional(`${baseUrl}/eth/v2/beacon/blocks/${p.slot}`));
+        if (!info.blockNumber) throw new Error("No execution payload");
+        Object.assign(patch, info);
+      } catch {
+        patch.blockAttempts = (p.blockAttempts || 0) + 1;
+        patch.blockNextTryAt = backoff(patch.blockAttempts);
       }
       store.recordProposal(patch);
     }
@@ -1834,6 +1927,7 @@ export function createBeaconClient({
   async function collectSnapshot() {
     const baseUrl = store.getEffectiveBeaconUrl();
     resetCachesForUrl(baseUrl);
+    optionalAllowed = false;
 
     if (!baseUrl) {
       return {
@@ -1852,34 +1946,51 @@ export function createBeaconClient({
       };
     }
 
+    const signals = beaconSignals ? await beaconSignals().catch(() => null) || {} : {};
+    const memoryPressure = memoryGuard(signals, nowImpl());
     try {
-      const [syncingRes, versionRes, finalityRes, genesisRes, specRes] = await Promise.all([
-        fetchImpl(`${baseUrl}/eth/v1/node/syncing`),
-        fetchImpl(`${baseUrl}/eth/v1/node/version`).catch(() => ({ data: { version: null } })),
-        fetchImpl(`${baseUrl}/eth/v1/beacon/states/head/finality_checkpoints`),
-        cachedGenesisTime
-          ? Promise.resolve({ data: { genesis_time: String(cachedGenesisTime) } })
-          : fetchImpl(`${baseUrl}/eth/v1/beacon/genesis`).catch(() => ({
-              data: { genesis_time: String(MAINNET_GENESIS_TIME) },
-            })),
-        cachedSpec
-          ? Promise.resolve(null)
+      // Establish a direct baseline per endpoint. After any failed or unhealthy
+      // check, only the node itself may clear the fault.
+      const metricSync = confirmedHead !== null && signals.head >= confirmedHead &&
+        healthyMetricHead(signals, cachedGenesisTime, cachedSpec, nowImpl());
+      const syncData = metricSync
+        ? { head_slot: signals.head }
+        : (await fetchImpl(`${baseUrl}/eth/v1/node/syncing`))?.data;
+      if (!Number.isSafeInteger(Number(syncData?.head_slot)) || Number(syncData.head_slot) < 0 ||
+          (!metricSync && typeof syncData.is_syncing !== "boolean")) {
+        throw new Error("Invalid Beacon sync status");
+      }
+      const [versionRes, genesisRes, specRes] = await Promise.all([
+        signals.version || memoryPressure ? null : cachedVersion && nowImpl() < cachedVersion.expires
+          ? cachedVersion.response
+          : fetchImpl(`${baseUrl}/eth/v1/node/version`).catch(() => null),
+        cachedGenesisTime || memoryPressure
+          ? null
+          : fetchImpl(`${baseUrl}/eth/v1/beacon/genesis`).catch(() => null),
+        cachedSpec || memoryPressure
+          ? null
           : fetchImpl(`${baseUrl}/eth/v1/config/spec`).catch(() => null),
       ]);
 
+      if (versionRes?.data?.version && cachedVersion?.response !== versionRes) {
+        cachedVersion = { response: versionRes, expires: nowImpl() + 3600_000 };
+      }
       if (!cachedSpec && specRes?.data) {
         cachedSpec = parseChainSpec(specRes.data);
+        chainIdKnown = Number(specRes.data.DEPOSIT_CHAIN_ID) === cachedSpec.depositChainId;
       }
       const spec = cachedSpec || DEFAULT_CHAIN_SPEC;
 
-      const genesisTime = Number(genesisRes?.data?.genesis_time || MAINNET_GENESIS_TIME);
+      const genesisTime = Number(genesisRes?.data?.genesis_time);
       if (Number.isFinite(genesisTime) && genesisTime > 1_500_000_000) {
         cachedGenesisTime = genesisTime;
       }
 
       const effectiveGenesis = cachedGenesisTime || MAINNET_GENESIS_TIME;
       const clock = computeClockPosition(effectiveGenesis, nowImpl(), spec);
-      const syncData = syncingRes?.data || {};
+      const fromMetrics = metricFinality(signals, Number(syncData.head_slot), spec);
+      const finalityRes = fromMetrics || (memoryPressure ? null :
+        await fetchImpl(`${baseUrl}/eth/v1/beacon/states/head/finality_checkpoints`));
       const syncHealth = evaluateBeaconSyncHealth({
         syncData,
         finalityData: finalityRes?.data || {},
@@ -1905,194 +2016,151 @@ export function createBeaconClient({
         finalityHealthy,
       } = syncHealth;
 
-      const watched = store.getState().validators;
+      const { validators: watched } = store.getState();
+      // A stale head can report is_syncing=false. Avoid asking for past duties or
+      // recording stale balances even when the node claims to be caught up.
+      const healthy = headSlot > 0 && currentEpoch === clock.epoch && !isSyncing &&
+        !isOptimistic && !elOffline && syncDistance <= 4 && finalityHealthy;
+      confirmedHead = healthy ? headSlot : null;
+      optionalAllowed = !memoryPressure && healthy;
+      // The sampled head can trail a live balance read. Cover the intervening
+      // slots when looking for withdrawals, while retaining the sampled lower
+      // bound for the next scan to avoid a gap.
+      const observationSlot = metricSync ? clock.slot : headSlot;
       let validators = [];
       let watchedInCommittee = [];
       let withdrawalSweep = null;
+      const period = Math.floor(currentEpoch / spec.epochsPerSyncCommitteePeriod);
 
-      if (watched.length > 0) {
-        const shouldCatchUpPrevEpoch =
-          currentEpoch > 0 && lastDutyEpoch !== null && lastDutyEpoch < currentEpoch - 1;
+      const watchKey = watched.join(",");
+      const epochSec = spec.slotsPerEpoch * spec.secondsPerSlot;
+      const margin = Math.min(60, Math.floor(epochSec / 3));
+      const elapsed = clock.slotInEpoch * spec.secondsPerSlot + clock.secondsIntoSlot;
+      const reportEpoch = currentEpoch - 2;
+      const history = store.getState().history.attestations;
 
-        const [rawValidators, syncCommRes, proposerRes, prevProposerRes] = await Promise.all([
-          fetchWatchedValidators(baseUrl, watched),
-          fetchImpl(`${baseUrl}/eth/v1/beacon/states/head/sync_committees`).catch(() => null),
-          fetchImpl(`${baseUrl}/eth/v1/validator/duties/proposer/${currentEpoch}`).catch(() => null),
-          shouldCatchUpPrevEpoch
-            ? fetchImpl(`${baseUrl}/eth/v1/validator/duties/proposer/${currentEpoch - 1}`).catch(
-                () => null,
-              )
-            : Promise.resolve(null),
-        ]);
+      // A pressure pause can still use the local TSDB and previously resolved keys.
+      async function recordVoteReports(rawValidators) {
+        if (!validatorPerformance || reportEpoch < 0 || elapsed < margin ||
+            lastPerformanceEpoch === currentEpoch || !rawValidators.length) return;
+        lastPerformanceEpoch = currentEpoch;
+        const pubkeys = rawValidators.map((item) => item.validator?.pubkey);
+        const reports = await validatorPerformance(pubkeys, clock).catch(() => new Map());
+        for (const item of rawValidators) {
+          const idx = String(item.index);
+          const report = reports.get(String(item.validator?.pubkey || "").toLowerCase());
+          if (!report || report.epoch !== reportEpoch) continue;
+          const existing = history[idx]?.find((r) => r.epoch === reportEpoch);
+          if (existing && !existing.livenessOnly) continue;
+          const { sourceHit, targetHit, headHit } = report;
+          const status = sourceHit && targetHit && headHit ? "optimal"
+            : sourceHit || targetHit || headHit ? "suboptimal" : "missed";
+          const row = { ...report, status, voteSource: "prometheus" };
+          store.recordAttestationEpoch(idx, { ...row, efficiencyPct: computeEpochEfficiency(row) });
+        }
+      }
 
-        const syncSet = new Set((syncCommRes?.data?.validators || []).map(String));
+      if (watched.length > 0 && canQuery()) {
+        const nearSweep = (lastNextWatchedEtaSeconds !== null &&
+          lastNextWatchedEtaSeconds <= SWEEP_APPROACHING_ETA_SECONDS) ||
+          (lastNextWatchedSlot !== null && headSlot >= lastNextWatchedSlot - 2);
+        const refreshBalances = validatorRead?.watchKey !== watchKey ||
+          nowImpl() - validatorRead.at >= (nearSweep ? 15_000 : 60_000) ||
+          headSlot < validatorRead.slot || headSlot - validatorRead.slot >= Math.ceil(60 / spec.secondsPerSlot);
+        if (refreshBalances) {
+          const at = nowImpl();
+          const rows = await fetchWatchedValidators(baseUrl, watched);
+          validatorRead = { at, slot: headSlot, watchKey, rows };
+        }
+        const rawValidators = validatorRead.rows;
+        const committeeKey = rawValidators.map((item) => item.validator?.pubkey).join(",");
+        if (cachedCommittee?.key && cachedCommittee.key !== committeeKey) cachedCommittee = null;
+        if (cachedCommittee?.period !== period && nowImpl() >= retryCommitteeAt) {
+          retryCommitteeAt = nowImpl() + MIN_COOLDOWN_MS;
+          const startSlot = period * spec.epochsPerSyncCommitteePeriod * spec.slotsPerEpoch;
+          const members = validatorCommittee && await validatorCommittee(
+            rawValidators.map((item) => item.validator?.pubkey),
+            effectiveGenesis + (startSlot + 1) * spec.secondsPerSlot,
+          ).catch(() => null);
+          if (members) {
+            const indices = rawValidators.filter((item) => members.has(item.validator.pubkey.toLowerCase()))
+              .map((item) => String(item.index));
+            cachedCommittee = { period, key: committeeKey, indices };
+          } else {
+            const res = await fetchOptional(`${baseUrl}/eth/v1/beacon/states/head/sync_committees`).catch(() => null);
+            if (Array.isArray(res?.data?.validators)) cachedCommittee = { period, indices: res.data.validators.map(String) };
+          }
+          if (cachedCommittee?.period === period) retryCommitteeAt = 0;
+        }
+        if (cachedDuties?.epoch !== currentEpoch && canQuery() && nowImpl() >= retryDutiesAt &&
+            computeClockPosition(effectiveGenesis, nowImpl(), spec).epoch === currentEpoch) {
+          retryDutiesAt = nowImpl() + MIN_COOLDOWN_MS;
+          const res = await fetchOptional(`${baseUrl}/eth/v1/validator/duties/proposer/${currentEpoch}`).catch(() => null);
+          if (Array.isArray(res?.data)) {
+            cachedDuties = { epoch: currentEpoch, res };
+            retryDutiesAt = 0;
+          }
+        }
+        const proposerRes = cachedDuties?.epoch === currentEpoch ? cachedDuties.res : null;
+
+        const syncSet = new Set(cachedCommittee?.period === period ? cachedCommittee.indices : []);
         const watchedIndices = [];
-        const effectiveBalanceByIndex = new Map();
         let balanceDropDetected = false;
+        let checkSmallDrop = false;
 
         for (const item of rawValidators) {
           const idx = String(item.index);
           watchedIndices.push(idx);
+          if (syncSet.has(idx)) watchedInCommittee.push(idx);
+          if (!refreshBalances) continue;
           const balanceGwei = Number(item.balance || 0);
           const effectiveBalanceGwei = Number(item.validator?.effective_balance || 0);
-          effectiveBalanceByIndex.set(idx, effectiveBalanceGwei);
           const prevBalance = lastObservedBalanceByIndex.get(idx);
-          if (prevBalance !== undefined && prevBalance - balanceGwei >= 500_000) {
-            balanceDropDetected = true;
+          if (prevBalance > balanceGwei) {
+            if (prevBalance - balanceGwei >= 500_000 || nearSweep) balanceDropDetected = true;
+            else if (execution?.isConfigured?.()) checkSmallDrop = true;
           }
           lastObservedBalanceByIndex.set(idx, balanceGwei);
-          if (syncSet.has(idx)) watchedInCommittee.push(idx);
-
           store.recordBalanceSnapshot(idx, {
-            ts: Date.now(),
+            ts: validatorRead.at,
+            slot: observationSlot,
             epoch: currentEpoch,
             balanceGwei,
             effectiveGwei: effectiveBalanceGwei,
           });
         }
 
-        const markEpochUnfetchable = (epoch) => {
-          unfetchableRewardEpochs.add(epoch);
-          if (unfetchableRewardEpochs.size > UNFETCHABLE_REWARD_EPOCHS_MAX) {
-            const oldest = unfetchableRewardEpochs.values().next().value;
-            if (oldest !== undefined) unfetchableRewardEpochs.delete(oldest);
-          }
-        };
+        await recordVoteReports(rawValidators);
 
-        const fetchAndRecordAttestationEpoch = async (epoch, { allowFinalityLeakHint = false } = {}) => {
-          const rewardRes = await fetchImpl(
-            `${baseUrl}/eth/v1/beacon/rewards/attestations/${epoch}`,
-            { method: "POST", body: watchedIndices },
-          );
-          const idealRewardsList = Array.isArray(rewardRes?.data?.ideal_rewards)
-            ? rewardRes.data.ideal_rewards
-            : [];
-          const idealByEffective = new Map();
-          for (const ir of idealRewardsList) {
-            const effKey = String(ir.effective_balance ?? "");
-            const idealTotal =
-              Number(ir.source || 0) + Number(ir.target || 0) + Number(ir.head || 0);
-            if (effKey && idealTotal > 0) {
-              idealByEffective.set(effKey, idealTotal);
-            }
-          }
-
-          const totalRewards = rewardRes?.data?.total_rewards || [];
-          const hasIdealZeroLeak =
-            idealRewardsList.length > 0 &&
-            idealRewardsList.every(
-              (ir) =>
-                Number(ir.source || 0) <= 0 &&
-                Number(ir.target || 0) <= 0 &&
-                Number(ir.head || 0) <= 0,
-            );
-          const anyInactivityPenalty = totalRewards.some(
-            (r) => Number(r.inactivity || 0) < 0,
-          );
-          const inInactivityLeak =
-            hasIdealZeroLeak ||
-            anyInactivityPenalty ||
-            (allowFinalityLeakHint && finalizedEpoch > 0 && currentEpoch - finalizedEpoch > 5);
-
-          for (const row of totalRewards) {
-            const idx = String(row.validator_index);
-            const { status, sourceHit, targetHit, headHit, rewardGwei } =
-              classifyAttestationReward(row, { inInactivityLeak });
-            const effBal = effectiveBalanceByIndex.get(idx);
-            const idealRewardGwei =
-              effBal !== undefined && idealByEffective.has(String(effBal))
-                ? idealByEffective.get(String(effBal))
-                : null;
-            const efficiencyPct = computeEpochEfficiency({
-              status,
-              sourceHit,
-              targetHit,
-              headHit,
-              rewardGwei,
-              idealRewardGwei,
-            });
-
-            store.recordAttestationEpoch(idx, {
-              epoch,
-              status,
-              sourceHit,
-              targetHit,
-              headHit,
-              rewardGwei,
-              idealRewardGwei,
-              efficiencyPct,
-            });
-          }
-          return totalRewards.length;
-        };
-
-        // Poll attestation rewards for the most recently finalized/completed epoch (currentEpoch - 2)
-        const targetRewardEpoch = Math.max(0, currentEpoch - 2);
-        const rewardsPollKey = `${targetRewardEpoch}:${[...watchedIndices].sort().join(",")}`;
-        if (watchedIndices.length > 0 && rewardsPollKey !== lastRewardsPollKey) {
-          try {
-            await fetchAndRecordAttestationEpoch(targetRewardEpoch, {
-              allowFinalityLeakHint: true,
-            });
-            lastRewardsPollKey = rewardsPollKey;
-          } catch {
-            // Some clients or pruned nodes may not expose /rewards/attestations; degrade gracefully.
-          }
-        }
-
-        // Backfill missing epochs within the 32-epoch ribbon window after downtime gaps
-        // (newest-first, bounded per poll so recovering nodes aren't hammered).
-        if (watchedIndices.length > 0 && !reportedIsSyncing && targetRewardEpoch > 0) {
-          const attMap = store.getState().history.attestations || {};
-          const windowStart = Math.max(0, targetRewardEpoch - (ATTESTATION_BACKFILL_WINDOW_EPOCHS - 1));
-          const missingSet = new Set();
-          for (const idx of watchedIndices) {
-            const history = attMap[idx] || [];
-            if (history.length === 0) continue;
-            const recordedEpochs = new Set();
-            let earliestRecorded = Infinity;
-            for (const rec of history) {
-              const ep = Number(rec?.epoch);
-              if (!Number.isFinite(ep)) continue;
-              recordedEpochs.add(ep);
-              if (ep < earliestRecorded) earliestRecorded = ep;
-            }
-            if (!Number.isFinite(earliestRecorded) || earliestRecorded >= targetRewardEpoch - 1) {
-              continue;
-            }
-            const scanStart = Math.max(windowStart, earliestRecorded + 1);
-            for (let ep = targetRewardEpoch - 1; ep >= scanStart; ep -= 1) {
-              if (!recordedEpochs.has(ep) && !unfetchableRewardEpochs.has(ep)) {
-                missingSet.add(ep);
-              }
-            }
-          }
-
-          if (missingSet.size > 0) {
-            const toBackfill = [...missingSet]
-              .sort((a, b) => b - a)
-              .slice(0, ATTESTATION_BACKFILL_PER_POLL);
-            for (const ep of toBackfill) {
-              try {
-                const count = await fetchAndRecordAttestationEpoch(ep, {
-                  allowFinalityLeakHint: false,
-                });
-                if (count === 0) {
-                  markEpochUnfetchable(ep);
-                }
-              } catch {
-                // Pruned or unavailable historical epoch: remember and stop walking older epochs.
-                markEpochUnfetchable(ep);
-                break;
-              }
+        // Only validators without a fresh report need a head-state activity
+        // check. Replace this provisional row when the vote report arrives.
+        const position = computeClockPosition(effectiveGenesis, nowImpl(), spec);
+        const targetEpoch = currentEpoch - 1;
+        const midEpoch = Math.floor(spec.slotsPerEpoch / 2);
+        const inWindow = position.slotInEpoch >= midEpoch && position.slotInEpoch < spec.slotsPerEpoch - 2;
+        if (canQuery() && watchedIndices.length && targetEpoch >= 0 && inWindow &&
+            position.epoch === currentEpoch && lastParticipationEpoch !== currentEpoch) {
+          lastParticipationEpoch = currentEpoch;
+          const missing = watchedIndices.filter((id) => !history[id]?.some(
+            (row) => row.epoch === targetEpoch || (row.epoch === reportEpoch && row.voteSource === "prometheus"),
+          ));
+          if (missing.length) {
+            const res = await fetchOptional(`${baseUrl}/eth/v1/validator/liveness/${targetEpoch}`, {
+              method: "POST", body: missing,
+            }).catch(() => null);
+            const requested = new Set(missing);
+            for (const row of res?.data || []) {
+              const idx = String(row.index);
+              if (!requested.has(idx) || typeof row.is_live !== "boolean") continue;
+              store.recordAttestationEpoch(idx, {
+                epoch: targetEpoch, status: row.is_live ? "live" : "inactive", livenessOnly: true,
+              });
             }
           }
         }
 
         const watchedSet = new Set(watchedIndices);
-        const updateSweepCursorFromBlock = (blk, fallbackSlot = null) => {
-          const withdrawals = blk?.data?.message?.body?.execution_payload?.withdrawals || [];
-          const blkSlot = Number(blk?.data?.message?.slot ?? fallbackSlot);
+        const updateSweepCursor = (withdrawals, blkSlot) => {
           if (!Number.isInteger(blkSlot) || blkSlot < 0) return;
           const totalVals = cachedRegistryProfile?.totalValidators ?? null;
           const extracted = extractSweepCursorFromWithdrawals(withdrawals, {
@@ -2103,7 +2171,7 @@ export function createBeaconClient({
           });
           if (!extracted) return;
 
-          const observedAtMs = Date.now();
+          const observedAtMs = nowImpl();
           if (extracted.ambiguous) {
             if (cachedSweepCursor && blkSlot > cachedSweepCursor.slot && totalVals) {
               const deltaIdx = circularForwardDistance(
@@ -2166,13 +2234,13 @@ export function createBeaconClient({
           }
         };
 
-        const recordBlockWithdrawals = (blk, slot) => {
-          updateSweepCursorFromBlock(blk, slot);
-          const withdrawals = blk?.data?.message?.body?.execution_payload?.withdrawals || [];
+        const recordWithdrawals = (withdrawals, slot) => {
+          updateSweepCursor(withdrawals, slot);
           for (const w of withdrawals) {
             if (watchedSet.has(String(w.validator_index))) {
               store.recordWithdrawal({
                 slot,
+                ...(w.index != null ? { withdrawalIndex: String(w.index) } : {}),
                 epoch: Math.floor(slot / spec.slotsPerEpoch),
                 validatorIndex: String(w.validator_index),
                 amountGwei: Number(w.amount || 0),
@@ -2185,7 +2253,26 @@ export function createBeaconClient({
           }
         };
 
-        // Check proposer duties in current epoch, any catch-up previous epoch, AND any
+        const recordBlockWithdrawals = (blk, slot) => {
+          const rows = blk?.data?.message?.body?.execution_payload?.withdrawals;
+          if (Array.isArray(rows)) recordWithdrawals(rows, slot);
+        };
+
+        const readExecutionWithdrawals = async (startSlot, latestOnly = false) => {
+          if (!execution?.isConfigured?.() || !execution.getWithdrawalBlocks || !chainIdKnown ||
+              !cachedGenesisTime || !canQuery()) return false;
+          const blocks = await execution.getWithdrawalBlocks({
+            startSlot, headSlot, maxHeadSlot: observationSlot, latestOnly, genesisTime: effectiveGenesis, spec,
+          }).catch(() => null);
+          if (!blocks?.length || !canQuery()) return false;
+          for (const { slot, withdrawals } of blocks) {
+            recordWithdrawals(withdrawals, slot);
+            scannedBlockSlots.add(slot);
+          }
+          return true;
+        };
+
+        // Check proposer duties in the current epoch and any
         // previously scheduled duties whose slot has now been passed by headSlot (including
         // last-slot-of-epoch proposals once the next epoch starts).
         const scannedBlockSlots = new Set();
@@ -2209,9 +2296,6 @@ export function createBeaconClient({
         for (const d of proposerRes?.data || []) {
           addDuty(d.slot, d.validator_index);
         }
-        for (const d of prevProposerRes?.data || []) {
-          addDuty(d.slot, d.validator_index);
-        }
         for (const p of existingProposals) {
           if (p.status === "scheduled" && Number(p.slot) <= headSlot) {
             const key = `${p.slot}:${p.validatorIndex}`;
@@ -2227,6 +2311,7 @@ export function createBeaconClient({
           }
         }
 
+        let proposalChecks = 0;
         for (const [key, duty] of candidateDuties) {
           const existing = existingProposalByKey.get(key);
           // Skip already-settled past proposals instead of re-fetching full blocks every poll
@@ -2236,10 +2321,11 @@ export function createBeaconClient({
 
           let status = existing?.status || "scheduled";
           let blockInfo = {};
-          if (duty.slot <= headSlot) {
+          if (duty.slot <= headSlot && canQuery() && proposalChecks < 2) {
+            proposalChecks++;
             scannedBlockSlots.add(duty.slot);
             try {
-              const blk = await fetchImpl(`${baseUrl}/eth/v2/beacon/blocks/${duty.slot}`);
+              const blk = await fetchOptional(`${baseUrl}/eth/v2/beacon/blocks/${duty.slot}`);
               if (blk?.data) {
                 status = "proposed";
                 blockInfo = extractExecutionBlockInfo(blk);
@@ -2267,71 +2353,51 @@ export function createBeaconClient({
             ).toISOString(),
           });
         }
-        lastDutyEpoch = currentEpoch;
+        if (canQuery()) await enrichProposalRewards(baseUrl, scannedBlockSlots);
 
-        await enrichProposalRewards(baseUrl, scannedBlockSlots);
-
-        // Exact sync committee rewards, only while a watched validator is on the committee.
-        // Process up to headSlot - 1 (a little behind head to avoid reorged slots).
-        if (watchedInCommittee.length > 0 && headSlot > 1) {
-          const lastSlot = headSlot - 1;
-          const fromSlot =
-            lastSyncRewardSlot !== null && lastSyncRewardSlot < lastSlot
-              ? Math.max(lastSyncRewardSlot + 1, lastSlot - 7)
-              : lastSlot;
-          for (let slot = fromSlot; slot <= lastSlot; slot += 1) {
-            try {
-              const res = await fetchImpl(`${baseUrl}/eth/v1/beacon/rewards/sync_committee/${slot}`, {
-                method: "POST",
-                body: watchedInCommittee,
-              });
-              for (const row of res?.data || []) {
-                store.recordSyncReward(
-                  String(row.validator_index),
-                  Math.floor(slot / spec.slotsPerEpoch),
-                  Number(row.reward),
-                  slot,
-                );
-              }
-            } catch {
-              // Missed slot (404) or client without the rewards endpoint — skip.
-            }
-          }
-          lastSyncRewardSlot = lastSlot;
-        } else {
-          lastSyncRewardSlot = null;
-        }
-
-        // If a watched validator balance dropped (typical automatic sweep), scan recent slots
-        // to capture the exact on-chain withdrawal even when another validator proposed the block.
-        if (balanceDropDetected && headSlot > 0) {
+        // Cover the time between actual balance reads, including polling jitter.
+        // Cap recovery after downtime instead of replaying historical blocks.
+        if ((balanceDropDetected || checkSmallDrop) && headSlot > 0 && canQuery()) {
+          const window = Math.min(20, Math.ceil(90 / spec.secondsPerSlot));
           const startSlot =
             lastObservedHeadSlot !== null && headSlot > lastObservedHeadSlot
-              ? Math.max(lastObservedHeadSlot + 1, headSlot - 4)
+              ? Math.max(lastObservedHeadSlot + 1, observationSlot - window + 1)
               : Math.max(0, headSlot - 2);
-          for (let slot = headSlot; slot >= startSlot; slot -= 1) {
-            if (scannedBlockSlots.has(slot)) continue;
-            scannedBlockSlots.add(slot);
-            try {
-              const blk = await fetchImpl(`${baseUrl}/eth/v2/beacon/blocks/${slot}`);
-              recordBlockWithdrawals(blk, slot);
-            } catch {
-              // Missed slot or pruned block — skip cleanly.
+          // A small penalty alone should never trigger a burst of full Beacon blocks.
+          const observed = await readExecutionWithdrawals(startSlot);
+          if (!observed && balanceDropDetected) {
+            for (let slot = observationSlot; slot >= startSlot && canQuery(); slot -= 1) {
+              if (scannedBlockSlots.has(slot)) continue;
+              scannedBlockSlots.add(slot);
+              try {
+                const blk = await fetchOptional(`${baseUrl}/eth/v2/beacon/blocks/${slot}`);
+                recordBlockWithdrawals(blk, slot);
+              } catch {
+                // Missed slot or pruned block — skip cleanly.
+              }
             }
           }
         }
-        lastObservedHeadSlot = headSlot;
+        if (refreshBalances) lastObservedHeadSlot = headSlot;
 
         // Refresh cached global sweep cursor and validator registry density profile periodically
         // so we can estimate each watched validator's next withdrawal sweep with minimal API load.
-        const nowMs = Date.now();
+        const nowMs = nowImpl();
         const maxKnownIndex = Math.max(
           0,
           cachedSweepCursor?.validatorIndex ?? 0,
           ...watchedIndices.map((idx) => Number(idx)).filter((n) => Number.isInteger(n) && n >= 0),
         );
+        const sweepCandidates = rawValidators.filter((item) => classifyValidatorSweepEligibility({
+          status: item.status,
+          balanceGwei: Number(item.balance || 0),
+          effectiveBalanceGwei: Number(item.validator?.effective_balance || 0),
+          withdrawalCredentials: item.validator?.withdrawal_credentials,
+          withdrawableEpoch: item.validator?.withdrawable_epoch,
+        }, currentEpoch, spec).eligible);
+        const sampleSweeps = canQuery() && sweepCandidates.length > 0;
         const needsRegistryProbe =
-          !syncData.is_syncing &&
+          sampleSweeps &&
           !registryProbeInFlight &&
           ((!cachedRegistryProfile &&
             nowMs - lastRegistryProbeAttemptMs >= REGISTRY_PROBE_RETRY_MS) ||
@@ -2341,8 +2407,8 @@ export function createBeaconClient({
 
         const anyWatchedClose =
           Boolean(cachedSweepCursor && cachedRegistryProfile) &&
-          watchedIndices.some((idxStr) => {
-            const idx = Number(idxStr);
+          sweepCandidates.some((item) => {
+            const idx = Number(item.index);
             if (!Number.isInteger(idx) || idx < 0) return false;
             const dist = circularForwardDistance(
               cachedSweepCursor.validatorIndex,
@@ -2351,20 +2417,14 @@ export function createBeaconClient({
             );
             return dist !== null && dist <= LOCAL_ARC_MAX_DISTANCE;
           });
-        const isSweepApproaching =
-          anyWatchedClose ||
-          (lastNextWatchedEtaSeconds !== null &&
-            lastNextWatchedEtaSeconds <= SWEEP_APPROACHING_ETA_SECONDS) ||
-          (lastNextWatchedSlot !== null && headSlot >= lastNextWatchedSlot - 2);
+        const isSweepApproaching = anyWatchedClose || nearSweep;
         const cursorRefreshMs = isSweepApproaching
           ? SWEEP_CURSOR_APPROACHING_REFRESH_MS
           : SWEEP_CURSOR_REFRESH_MS;
 
-        const needsCursorRefresh =
-          headSlot > 0 &&
-          (!cachedSweepCursor ||
-            (headSlot > cachedSweepCursor.slot &&
-              nowMs - lastSweepCursorAttemptMs >= cursorRefreshMs));
+        const needsCursorRefresh = sampleSweeps && !scannedBlockSlots.has(headSlot) &&
+          (!cachedSweepCursor || headSlot > cachedSweepCursor.slot) &&
+          nowMs - lastSweepCursorAttemptMs >= cursorRefreshMs;
 
         if (needsRegistryProbe) {
           lastRegistryProbeAttemptMs = nowMs;
@@ -2403,9 +2463,10 @@ export function createBeaconClient({
         const [, headBlkRes] = await Promise.all([
           registryProbeInFlight ? waitWithCap(registryProbeInFlight, REGISTRY_PROBE_WAIT_MS) : Promise.resolve(null),
           needsCursorRefresh
-            ? (() => {
+            ? (async () => {
                 lastSweepCursorAttemptMs = nowMs;
-                return fetchImpl(`${baseUrl}/eth/v2/beacon/blocks/head`).catch(() => null);
+                if (await readExecutionWithdrawals(headSlot, true)) return null;
+                return fetchOptional(`${baseUrl}/eth/v2/beacon/blocks/head`).catch(() => null);
               })()
             : Promise.resolve(null),
         ]);
@@ -2419,26 +2480,13 @@ export function createBeaconClient({
         // run a targeted near-field sample (or exact count within 240 indices) so local clusters
         // of active/exited validators don't distort the final countdown.
         const localArcs = {};
-        if (cachedSweepCursor && cachedRegistryProfile && !syncData.is_syncing) {
+        if (cachedSweepCursor && cachedRegistryProfile && canQuery()) {
           const curIdx = cachedSweepCursor.validatorIndex;
           const totalVals = cachedRegistryProfile.totalValidators;
           const approachingTargets = [];
-          for (const item of rawValidators) {
+          for (const item of sweepCandidates) {
             const idx = Number(item.index);
             if (!Number.isInteger(idx) || idx < 0) continue;
-            const elig = classifyValidatorSweepEligibility(
-              {
-                index: String(idx),
-                status: item.status || "unknown",
-                balanceGwei: Number(item.balance || 0),
-                effectiveBalanceGwei: Number(item.validator?.effective_balance || 0),
-                withdrawalCredentials: item.validator?.withdrawal_credentials || "",
-                withdrawableEpoch: item.validator?.withdrawable_epoch || null,
-              },
-              currentEpoch,
-              spec,
-            );
-            if (!elig.eligible) continue;
             const dist = circularForwardDistance(curIdx, idx, totalVals);
             if (dist !== null && dist > 0 && dist <= LOCAL_ARC_MAX_DISTANCE) {
               approachingTargets.push({ targetIndex: idx, dist });
@@ -2566,30 +2614,34 @@ export function createBeaconClient({
           const attHistory = state.history.attestations[idx] || [];
           const balHistory = state.history.balances[idx] || [];
           const valWithdrawals = withdrawalsByValidator.get(idx) || [];
-          const recentAtt = attHistory.slice(-32);
-          const effectivenessPct = computeEffectiveness(recentAtt);
+          const recentAtt = attHistory.filter((r) => r.epoch > reportEpoch - 32 && r.epoch < currentEpoch).slice(-32);
+          const voteRecords = recentAtt.filter((r) => r.voteSource === "prometheus");
+          const mostRecentReport = reportEpoch - (elapsed < margin ? 1 : 0);
+          const effectivenessPct = voteRecords.at(-1)?.epoch >= mostRecentReport
+            ? computeEffectiveness(voteRecords) : null;
           const rewardStats = computeRewardStats(balHistory, effectiveBalanceGwei, valWithdrawals);
           const withdrawalType = classifyWithdrawalPrefix(item.validator?.withdrawal_credentials);
           const withdrawableEpoch = item.validator?.withdrawable_epoch || null;
 
-          let consecutiveMisses = 0;
-          for (let i = attHistory.length - 1; i >= 0; i -= 1) {
-            if (attHistory[i].status === "missed") consecutiveMisses += 1;
-            else break;
-          }
-
-          const latestAttestationEpoch = attHistory.length
-            ? Number(attHistory[attHistory.length - 1].epoch)
-            : null;
+          const latest = attHistory.at(-1);
+          const latestAttestationEpoch = latest?.epoch ?? null;
           const statusLower = String(item.status || "unknown").toLowerCase();
           const isActiveOnChain = statusLower.includes("active") && !statusLower.includes("slash");
-          const liveness = isActiveOnChain
-            ? consecutiveMisses >= 2
-              ? "offline"
-              : headStale
-                ? "stale"
-                : "online"
-            : null;
+          const expected = latest?.voteSource === "prometheus"
+            ? mostRecentReport
+            : targetEpoch - (position.slotInEpoch < midEpoch ? 1 : 0);
+          const fresh = latest && latest.epoch >= expected && latest.epoch < currentEpoch && latest.status !== "unknown";
+          let consecutiveMisses = 0;
+          if (fresh && isActiveOnChain) {
+            for (let i = attHistory.length - 1; i >= 0; i -= 1) {
+              const row = attHistory[i];
+              if (row.epoch !== latest.epoch - consecutiveMisses ||
+                  (row.status !== "missed" && row.status !== "inactive")) break;
+              consecutiveMisses += 1;
+            }
+          }
+          const liveness = !isActiveOnChain ? null : !fresh ? "unknown"
+            : consecutiveMisses >= 2 ? "offline" : consecutiveMisses ? "inactive" : "online";
 
           const validatorObj = {
             index: idx,
@@ -2613,6 +2665,8 @@ export function createBeaconClient({
             withdrawalAddress: extractWithdrawalAddress(item.validator?.withdrawal_credentials),
             inSyncCommittee: syncSet.has(idx),
             effectivenessPct,
+            voteEpochCount: voteRecords.length,
+            participationSource: fresh ? (latest.voteSource || (latest.livenessOnly ? "liveness" : "archive")) : null,
             consecutiveMisses,
             attestations: recentAtt,
             attestationHistoryCount:
@@ -2681,29 +2735,48 @@ export function createBeaconClient({
           };
         }
 
+        cachedValidators = validators;
         store.save();
+      } else if (watched.length) {
+        if (memoryPressure && currentEpoch === clock.epoch && validatorRead?.watchKey === watchKey &&
+            lastPerformanceEpoch !== currentEpoch && elapsed >= margin) {
+          await recordVoteReports(validatorRead.rows);
+          store.save();
+        }
+        validators = cachedValidators
+          .filter((v) => watched.includes(v.index) || watched.includes(v.pubkey))
+          .map((v) => ({
+            ...v, liveness: "stale", participationSource: null, effectivenessPct: null,
+            consecutiveMisses: 0, nextSweep: null,
+          }));
       }
 
       return {
         configured: true,
+        pollingPaused: !canQuery(),
+        memoryPressure,
+        balancesAsOf: validatorRead ? new Date(validatorRead.at).toISOString() : null,
+        cooldownUntil: cooldownUntil > nowImpl() ? new Date(cooldownUntil).toISOString() : null,
         connected: true,
         error: null,
         fetchedAt: new Date(nowImpl()).toISOString(),
         clock,
         node: {
-          version: versionRes?.data?.version || "Unknown",
+          syncSource: metricSync ? "prometheus" : "beacon",
+          version: signals.version || versionRes?.data?.version || cachedVersion?.response.data.version || "Unknown",
           headSlot,
           currentEpoch,
           syncDistance,
-          reportedSyncDistance,
+          reportedSyncDistance: metricSync ? null : reportedSyncDistance,
           clockSlotLag,
           isSyncing,
-          reportedIsSyncing,
+          reportedIsSyncing: metricSync ? null : reportedIsSyncing,
           headStale,
-          isOptimistic,
-          elOffline,
+          isOptimistic: metricSync ? null : isOptimistic,
+          elOffline: metricSync ? null : elOffline,
         },
-        finality: {
+        finality: finalityRes && {
+          source: fromMetrics ? "prometheus" : "beacon",
           justifiedEpoch,
           finalizedEpoch,
           gap: finalityGap,
@@ -2713,6 +2786,7 @@ export function createBeaconClient({
         },
         syncCommittee: {
           watchedInCommittee,
+          available: !watched.length || (canQuery() && cachedCommittee?.period === period),
         },
         withdrawalSweep,
         validators,
@@ -2720,8 +2794,12 @@ export function createBeaconClient({
         withdrawals: store.getState().history.withdrawals,
       };
     } catch (err) {
+      optionalAllowed = false;
+      coolDown();
       return {
         configured: true,
+        memoryPressure,
+        pollingPaused: true,
         connected: false,
         error: err.message || "Unable to reach Beacon API",
         fetchedAt: new Date().toISOString(),

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { computeWindowEarnings, voteFraction } from "./beacon.js";
 
 export const DEFAULT_ALERT_RULES = {
   nodeUnreachableEnabled: true,
@@ -27,7 +28,7 @@ export const DEFAULT_STATE = {
   validators: [],
   validatorGroups: {},
   beaconApiUrl: "",
-  // Optional read-only Execution Layer JSON-RPC URL (prices proposed blocks: tips & MEV)
+  // Optional read-only Execution Layer JSON-RPC URL (withdrawals, tips & MEV)
   executionRpcUrl: "",
   rules: { ...DEFAULT_ALERT_RULES },
   channels: {
@@ -156,6 +157,8 @@ export function aggregateDailyRewards(
       rewardGwei: 0,
       idealGwei: 0,
       epochs: 0,
+      voteCount: 0,
+      voteFractionSum: 0,
       missed: 0,
       suboptimal: 0,
       syncGwei: 0,
@@ -184,9 +187,15 @@ export function aggregateDailyRewards(
       if (!Number.isFinite(epoch)) continue;
       const bucket = buckets[dayKey((genesisSec + epoch * epochSec) * 1000) - firstKey];
       if (!bucket) continue;
-      bucket.rewardGwei += Number(rec.rewardGwei) || 0;
-      bucket.idealGwei += Number(rec.idealRewardGwei) || 0;
-      bucket.epochs += 1;
+      if (rec.livenessOnly) continue;
+      if (rec.voteSource === "prometheus") {
+        bucket.voteCount += 1;
+        bucket.voteFractionSum += voteFraction(rec);
+      } else {
+        bucket.rewardGwei += Number(rec.rewardGwei) || 0;
+        bucket.idealGwei += Number(rec.idealRewardGwei) || 0;
+        bucket.epochs += 1;
+      }
       if (rec.status === "missed") bucket.missed += 1;
       else if (rec.status === "suboptimal") bucket.suboptimal += 1;
     }
@@ -577,7 +586,10 @@ export function createStore({ dataDir, env = process.env }) {
     return state.validators;
   }
 
-  function updateSettings({ beaconApiUrl, executionRpcUrl, rules, channels } = {}) {
+  function updateSettings({ beaconApiUrl, detailedRewards, executionRpcUrl, rules, channels } = {}) {
+    if (detailedRewards !== undefined) {
+      throw new Error("Beacon reward collection is no longer supported");
+    }
     if (beaconApiUrl !== undefined) {
       state.beaconApiUrl = beaconApiUrl === "" ? "" : validateHttpUrl(beaconApiUrl);
     }
@@ -696,7 +708,7 @@ export function createStore({ dataDir, env = process.env }) {
       if (r.status === "missed") {
         missedCount += 1;
         issuesCount += 1;
-      } else if (r.status === "suboptimal") {
+      } else if (r.status === "suboptimal" || r.status === "inactive") {
         issuesCount += 1;
       }
     }
@@ -706,7 +718,7 @@ export function createStore({ dataDir, env = process.env }) {
       normFilter === "missed"
         ? newestFirst.filter((r) => r.status === "missed")
         : normFilter === "issues"
-          ? newestFirst.filter((r) => r.status === "missed" || r.status === "suboptimal")
+          ? newestFirst.filter((r) => r.status === "missed" || r.status === "suboptimal" || r.status === "inactive")
           : newestFirst;
 
     const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)));
@@ -735,7 +747,7 @@ export function createStore({ dataDir, env = process.env }) {
   function getDailyAttestationRewards(indices = [], options = {}) {
     const keys = [...new Set((indices || []).map((i) => String(i || "").trim()).filter((k) => /^\d{1,12}$/.test(k)))];
     const keySet = new Set(keys);
-    return aggregateDailyRewards(
+    const days = aggregateDailyRewards(
       keys.map((k) => loadAttestationArchive(k)),
       options,
       {
@@ -743,6 +755,22 @@ export function createStore({ dataDir, env = process.env }) {
         proposals: (state.history.proposals || []).filter((p) => keySet.has(String(p.validatorIndex))),
       },
     );
+    // Attribute each observed balance change
+    // to the day of its later sample, skipping long gaps and unobserved sweeps.
+    for (const id of keys) {
+      const points = state.history.balances[id] || [];
+      const withdrawals = state.history.withdrawals.filter((w) => String(w.validatorIndex) === id);
+      for (let i = 1; i < points.length; i++) {
+        const prev = points[i - 1];
+        const curr = points[i];
+        const day = days[Math.floor((curr.ts - days[0].startMs) / 86_400_000)];
+        if (!day || curr.ts - prev.ts > 2 * 3600_000) continue;
+        const { earnedGwei, coveredHours } = computeWindowEarnings([prev, curr], 0, curr.effectiveGwei, withdrawals);
+        if (!coveredHours) continue;
+        day.balanceChangeGwei = (day.balanceChangeGwei || 0) + earnedGwei;
+      }
+    }
+    return days;
   }
 
   function recordSyncReward(validatorIndex, epoch, rewardGwei, slot = null) {
@@ -845,13 +873,18 @@ export function createStore({ dataDir, env = process.env }) {
   }
 
   function recordWithdrawal(withdrawal) {
-    const exists = state.history.withdrawals.some(
+    const existing = state.history.withdrawals.find(
       (w) =>
         w.slot === withdrawal.slot &&
-        String(w.validatorIndex) === String(withdrawal.validatorIndex),
+        String(w.validatorIndex) === String(withdrawal.validatorIndex) &&
+        (w.withdrawalIndex == null || withdrawal.withdrawalIndex == null ||
+          w.withdrawalIndex === withdrawal.withdrawalIndex),
     );
-    if (!exists) {
+    if (existing) {
+      if (withdrawal.withdrawalIndex != null) Object.assign(existing, withdrawal);
+    } else {
       state.history.withdrawals.unshift(withdrawal);
+      state.history.withdrawals.sort((a, b) => b.slot - a.slot);
       if (state.history.withdrawals.length > 250) {
         state.history.withdrawals.length = 250;
       }

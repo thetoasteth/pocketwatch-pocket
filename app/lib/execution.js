@@ -1,5 +1,4 @@
-// Read-only Execution Layer JSON-RPC client used ONLY to price blocks proposed by watched
-// validators (priority fees for locally built blocks, builder payment for MEV-Boost blocks).
+// Read-only Execution Layer JSON-RPC for withdrawal observations and proposal income.
 //
 // Safety: only the read-only methods below can ever be sent, requests are time- and
 // size-bounded, and the URL is validated so the authenticated Engine API (8551) is refused.
@@ -21,6 +20,25 @@ export function isAllowedExecutionMethod(method) {
 
 function toHexQuantity(n) {
   return `0x${BigInt(n).toString(16)}`;
+}
+
+function quantity(raw) {
+  if (typeof raw !== "string" || !/^0x(0|[1-9a-f][0-9a-f]*)$/i.test(raw) ||
+      !Number.isSafeInteger(Number(raw))) throw new Error("Invalid execution quantity");
+  return Number(raw);
+}
+
+function decodeWithdrawals(rows, limit) {
+  if (!Array.isArray(rows) || rows.length > limit) throw new Error("Invalid withdrawal list");
+  let previous = null;
+  return rows.map((row) => {
+    const index = quantity(row.index);
+    const amount = quantity(row.amount);
+    if (!amount || !/^0x[0-9a-f]{40}$/i.test(row.address) ||
+        (previous !== null && index !== previous + 1)) throw new Error("Invalid withdrawal");
+    previous = index;
+    return { index, validator_index: String(quantity(row.validatorIndex)), amount, address: row.address };
+  });
 }
 
 function big(value) {
@@ -96,14 +114,16 @@ export function createExecutionClient({ getUrl, fetchImpl = fetch, timeoutMs = D
     return Boolean(getUrl?.());
   }
 
-  async function call(method, params = []) {
+  async function call(method, params = [], deadline = Infinity) {
     if (!isAllowedExecutionMethod(method)) {
       throw new Error(`Execution RPC method not allowed: ${method}`);
     }
     const url = getUrl?.();
     if (!url) throw new Error("Execution RPC URL is not configured");
+    const remaining = Math.min(timeoutMs, deadline - Date.now());
+    if (remaining <= 0) throw new Error("Execution RPC request timed out");
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), remaining);
     try {
       const res = await fetchImpl(url, {
         method: "POST",
@@ -138,6 +158,39 @@ export function createExecutionClient({ getUrl, fetchImpl = fetch, timeoutMs = D
 
   async function getChainId() {
     return Number(big(await call("eth_chainId", [])));
+  }
+
+  // Walk canonical parents, since a missed slot consumes no execution block
+  // number. Return nothing to the caller until the entire window validates.
+  async function getWithdrawalBlocks({ startSlot, headSlot, maxHeadSlot = headSlot, latestOnly = false, genesisTime, spec }) {
+    const url = getUrl();
+    // Share one timeout across the window so a slow RPC cannot delay the
+    // next memory check by a full timeout per block.
+    const deadline = Date.now() + timeoutMs;
+    if (![startSlot, headSlot, maxHeadSlot].every(Number.isSafeInteger) ||
+        startSlot < 0 || headSlot < startSlot || maxHeadSlot < headSlot || maxHeadSlot - startSlot >= 20 ||
+        quantity(await call("eth_chainId", [], deadline)) !== spec.depositChainId) {
+      throw new Error("Invalid withdrawal window or chain");
+    }
+    const blocks = [];
+    let child = null;
+    for (let i = 0; i <= maxHeadSlot - startSlot; i++) {
+      const tag = child ? toHexQuantity(child.number - 1) : "latest";
+      const block = await call("eth_getBlockByNumber", [tag, false], deadline);
+      const number = quantity(block?.number);
+      const slot = (quantity(block.timestamp) - genesisTime) / spec.secondsPerSlot;
+      if (getUrl() !== url || !Number.isSafeInteger(slot) || slot < 0 ||
+          !/^0x[0-9a-f]{64}$/i.test(block.hash) || !/^0x[0-9a-f]{64}$/i.test(block.parentHash) ||
+          (child ? number !== child.number - 1 || slot >= child.slot ||
+            block.hash.toLowerCase() !== child.parentHash : slot < headSlot || slot > maxHeadSlot)) {
+        throw new Error("Execution chain does not match the requested slots");
+      }
+      if (slot < startSlot) break;
+      blocks.push({ slot, withdrawals: decodeWithdrawals(block.withdrawals, spec.maxWithdrawalsPerPayload) });
+      if (latestOnly || slot === startSlot) break;
+      child = { slot, number, parentHash: block.parentHash.toLowerCase() };
+    }
+    return blocks;
   }
 
   async function getBlockReceipts(blockTag, txs) {
@@ -180,5 +233,5 @@ export function createExecutionClient({ getUrl, fetchImpl = fetch, timeoutMs = D
     return computeExecutionReward(block, receipts);
   }
 
-  return { isConfigured, call, getChainId, getProposalExecutionReward };
+  return { isConfigured, call, getChainId, getWithdrawalBlocks, getProposalExecutionReward };
 }

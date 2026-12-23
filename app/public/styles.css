@@ -1041,6 +1041,7 @@ tr.clickable:hover td {
   display: inline-block;
 }
 
+.tick.live,
 .tick.optimal {
   background: var(--green);
 }
@@ -1049,6 +1050,7 @@ tr.clickable:hover td {
   background: var(--amber);
 }
 
+.tick.inactive,
 .tick.missed {
   background: var(--red);
 }

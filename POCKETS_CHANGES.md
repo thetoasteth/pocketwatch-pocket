@@ -49,3 +49,7 @@ lines added since the last Update as that version's summary.
 - Exclude Prometheus history from backups using Compose volume bindings
 - Detect stalled beacon head lag, optimistic sync, stale finality, and offline validator liveness with post-downtime attestation backfill
 - Add inline cancel action and Escape exit for creating validator groups, display 24h, 7d, and 1m consensus APR, and hide wrapped dot separators
+- Default to lightweight validator monitoring and throttle Beacon API requests during recovery
+- Read Prysm vote efficiency and net balance changes from Prometheus and remove Beacon reward queries
+- Reduce Beacon polling with Prometheus, pause under memory pressure and read withdrawals from execution blocks
+- Infer healthy Prysm sync from Prometheus and verify anomalies through the Beacon API

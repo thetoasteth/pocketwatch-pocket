@@ -173,17 +173,15 @@ test("Beacon client computes effectiveness, withdrawal credentials, proposals, a
           },
         };
       }
-      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
-        return {
-          data: {
-            total_rewards: [{ validator_index: "482910", source: "4000", target: "7000", head: "4200" }],
-          },
-        };
-      }
       throw new Error(`Unexpected mock URL ${p}`);
     };
 
-    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const client = createBeaconClient({
+      store, fetchImpl: mockFetch, nowImpl: () => (1606824023 + 9_600_101 * 12) * 1000,
+      validatorPerformance: async ([key], clock) => new Map([
+        [key, { epoch: clock.epoch - 2, sourceHit: true, targetHit: true, headHit: true }],
+      ]),
+    });
     const snap = await client.collectSnapshot();
 
     assert.equal(snap.connected, true);
@@ -213,7 +211,7 @@ test("Beacon client observes automatic withdrawal sweeps when watched validator 
     const mockFetch = async (url, opts = {}) => {
       const p = new URL(url).pathname;
       if (p === "/eth/v1/node/syncing") {
-        const slot = pollCount === 1 ? "9600100" : "9600102";
+        const slot = pollCount === 1 ? "9600100" : "9600105";
         return { data: { head_slot: slot, sync_distance: "0", is_syncing: false, el_offline: false } };
       }
       if (p === "/eth/v1/node/version") return { data: { version: "Lighthouse/v7.0.0" } };
@@ -243,9 +241,6 @@ test("Beacon client observes automatic withdrawal sweeps when watched validator 
       }
       if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
       if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
-      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
-        return { data: { total_rewards: [] } };
-      }
       if (p === "/eth/v2/beacon/blocks/9600101") {
         return {
           data: {
@@ -265,13 +260,16 @@ test("Beacon client observes automatic withdrawal sweeps when watched validator 
           },
         };
       }
-      if (p === "/eth/v2/beacon/blocks/9600102") {
+      if (/\/blocks\/960010[2-5]$/.test(p)) {
         return { data: { message: { body: { execution_payload: { withdrawals: [] } } } } };
       }
+      if (p.endsWith("/blocks/head")) return { data: null };
       throw new Error(`Unexpected mock URL ${p}`);
     };
 
-    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const client = createBeaconClient({
+      store, fetchImpl: mockFetch, nowImpl: () => (1606824023 + (pollCount === 1 ? 9_600_100 : 9_600_105) * 12) * 1000,
+    });
     pollCount = 1;
     const snap1 = await client.collectSnapshot();
     assert.equal(snap1.withdrawals.length, 0);
@@ -1145,9 +1143,9 @@ test("Beacon client handles last-slot proposals, transient fetch errors, block f
       if (p === "/eth/v1/node/syncing") {
         // Epoch 10 on Gnosis (16 slots/epoch) is slots 160..175; last slot is 175.
         // Phase 1: headSlot=174 (epoch 10, slot 175 scheduled, slot 170 transient error)
-        // Phase 2: headSlot=176 (epoch 11, slot 175 404 missed, slot 170 succeeds proposed)
-        // Phase 3: headSlot=177 (epoch 11, settled slots 170 & 175 must NOT be re-fetched)
-        const slot = phase === 1 ? "174" : phase === 2 ? "176" : "177";
+        // Phase 2: headSlot=186 (epoch 11, slot 175 404 missed, slot 170 succeeds proposed)
+        // Phase 3: headSlot=187 (epoch 11, settled slots 170 & 175 must NOT be re-fetched)
+        const slot = phase === 1 ? "174" : phase === 2 ? "186" : "187";
         return { data: { head_slot: slot, sync_distance: "0", is_syncing: false, el_offline: false } };
       }
       if (p === "/eth/v1/beacon/states/head/validators") {
@@ -1182,14 +1180,6 @@ test("Beacon client handles last-slot proposals, transient fetch errors, block f
       if (p === "/eth/v1/validator/duties/proposer/11") {
         return { data: [] };
       }
-      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
-        return {
-          data: {
-            ideal_rewards: [{ effective_balance: "32000000000", source: "4000", target: "7600", head: "4000" }],
-            total_rewards: [{ validator_index: "100", source: "4000", target: "7600", head: "0" }],
-          },
-        };
-      }
       if (p.startsWith("/eth/v2/beacon/blocks/")) {
         const slot = Number(p.split("/").pop());
         blockFetchCounts.set(slot, (blockFetchCounts.get(slot) || 0) + 1);
@@ -1208,7 +1198,12 @@ test("Beacon client handles last-slot proposals, transient fetch errors, block f
       throw new Error(`Unexpected mock URL ${p}`);
     };
 
-    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const client = createBeaconClient({
+      validatorPerformance: async ([key], clock) => new Map([
+        [key, { epoch: clock.epoch - 2, sourceHit: true, targetHit: true, headHit: false }],
+      ]),
+      store, fetchImpl: mockFetch, nowImpl: () => (1638993340 + [0, 174, 186, 187][phase] * 5) * 1000,
+    });
 
     // Phase 1: slot 170 hits transient timeout -> stays scheduled (NOT missed); slot 175 scheduled
     phase = 1;
@@ -1219,7 +1214,7 @@ test("Beacon client handles last-slot proposals, transient fetch errors, block f
     assert.equal(snap1.clock.currencySymbol, "mGNO");
     assert.equal(snap1.node.currentEpoch, 10);
     assert.equal(snap1.validators[0].attestations[0].inclusionDelay, undefined);
-    assert.equal(snap1.validators[0].attestations[0].efficiencyPct, 74.4);
+    assert.equal(snap1.validators[0].attestations[0].efficiencyPct, 74.1);
     assert.equal(snap1.proposals.find((x) => x.slot === 170).status, "scheduled");
     assert.equal(snap1.proposals.find((x) => x.slot === 175).status, "scheduled");
 
@@ -1544,8 +1539,7 @@ test("inactivity leak zero rewards do not trigger false missed attestation alert
     null,
   );
 
-  // End-to-end Beacon client test across two inactivity-leak epochs:
-  // validator 101 attests timely (all 0s), validator 102 actually misses (negative rewards).
+  // Vote gauges distinguish timely participation from misses independently of reward amounts.
   await withTempDir(async (dir) => {
     const store = createStore({
       dataDir: dir,
@@ -1572,8 +1566,8 @@ test("inactivity leak zero rewards do not trigger false missed attestation alert
       if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
         return {
           data: {
-            current_justified: { epoch: "300001" },
-            finalized: { epoch: "300000" },
+            current_justified: { epoch: String(epoch - 1) },
+            finalized: { epoch: String(epoch - 2) },
           },
         };
       }
@@ -1608,29 +1602,17 @@ test("inactivity leak zero rewards do not trigger false missed attestation alert
       }
       if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
       if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
-      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
-        return {
-          data: {
-            ideal_rewards: [
-              { effective_balance: "32000000000", source: "0", target: "0", head: "0" },
-            ],
-            total_rewards: [
-              { validator_index: "101", source: "0", target: "0", head: "0", inactivity: "0" },
-              {
-                validator_index: "102",
-                source: "-4000",
-                target: "-7600",
-                head: "0",
-                inactivity: "-25000",
-              },
-            ],
-          },
-        };
-      }
+      if (p.endsWith("/blocks/head")) return { data: null };
       throw new Error(`Unexpected mock URL ${p}`);
     };
 
-    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const client = createBeaconClient({
+      validatorPerformance: async ([one, two], clock) => new Map([
+        [one, { epoch: clock.epoch - 2, sourceHit: true, targetHit: true, headHit: true, balanceDeltaGwei: 0 }],
+        [two, { epoch: clock.epoch - 2, sourceHit: false, targetHit: false, headHit: false, balanceDeltaGwei: -10000 }],
+      ]),
+      store, fetchImpl: mockFetch, nowImpl: () => (1606824023 + (epoch * 32 + 5) * 12) * 1000,
+    });
     await client.collectSnapshot();
     epoch = 300011;
     const snap = await client.collectSnapshot();
@@ -1638,8 +1620,8 @@ test("inactivity leak zero rewards do not trigger false missed attestation alert
     const v101 = snap.validators.find((v) => v.index === "101");
     const v102 = snap.validators.find((v) => v.index === "102");
     assert.equal(v101.consecutiveMisses, 0);
-    assert.equal(v101.attestations.every((a) => a.status === "leak"), true);
-    assert.equal(v101.effectivenessPct, null);
+    assert.equal(v101.attestations.every((a) => a.status === "optimal"), true);
+    assert.equal(v101.effectivenessPct, 100);
     assert.equal(v102.consecutiveMisses, 2);
     assert.equal(v102.attestations.every((a) => a.status === "missed"), true);
 
@@ -2415,9 +2397,6 @@ test("Beacon client probes registry density, tracks head sweep cursor, and estim
       }
       if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
       if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
-      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
-        return { data: { total_rewards: [] } };
-      }
       if (p === "/eth/v2/beacon/blocks/head") {
         return {
           data: {
@@ -2439,7 +2418,9 @@ test("Beacon client probes registry density, tracks head sweep cursor, and estim
       throw new Error(`Unexpected mock URL ${p}`);
     };
 
-    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const client = createBeaconClient({
+      store, fetchImpl: mockFetch, nowImpl: () => (1606824023 + headSlot * 12) * 1000,
+    });
     const snap1 = await client.collectSnapshot();
 
     assert.equal(snap1.withdrawalSweep.available, true);
@@ -2555,10 +2536,8 @@ test("Beacon client falls back to single-ID binary search when node rejects out-
         return { data: makeVal(id) };
       }
       if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
+      if (p.startsWith("/eth/v1/validator/liveness/")) return { data: [] };
       if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
-      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
-        return { data: { total_rewards: [] } };
-      }
       if (p === "/eth/v2/beacon/blocks/head") {
         return {
           data: {
@@ -2579,7 +2558,9 @@ test("Beacon client falls back to single-ID binary search when node rejects out-
       throw new Error(`Unexpected mock URL ${p}`);
     };
 
-    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const client = createBeaconClient({
+      store, fetchImpl: mockFetch, nowImpl: () => (1606824023 + headSlot * 12) * 1000,
+    });
     const snap = await client.collectSnapshot();
 
     assert.equal(snap.connected, true);
@@ -2731,7 +2712,7 @@ test("withdrawal sweep estimation uses near-field local sampling, exact countdow
       }
       if (p === "/eth/v1/node/version") return { data: { version: "Lighthouse/v7.0.0" } };
       if (p === "/eth/v1/beacon/states/head/finality_checkpoints") {
-        return { data: { current_justified: { epoch: "300002" }, finalized: { epoch: "300001" } } };
+        return { data: { current_justified: { epoch: String(Math.floor(headSlot / 32) - 1) }, finalized: { epoch: String(Math.floor(headSlot / 32) - 2) } } };
       }
       if (p === "/eth/v1/beacon/genesis") return { data: { genesis_time: "1606824023" } };
       if (p === "/eth/v1/config/spec") {
@@ -2757,9 +2738,6 @@ test("withdrawal sweep estimation uses near-field local sampling, exact countdow
       }
       if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
       if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
-      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
-        return { data: { total_rewards: [] } };
-      }
       if (p === "/eth/v2/beacon/blocks/head") {
         return {
           data: {
@@ -2773,7 +2751,9 @@ test("withdrawal sweep estimation uses near-field local sampling, exact countdow
       throw new Error(`Unexpected mock URL ${p}`);
     };
 
-    const client = createBeaconClient({ store, fetchImpl: mockFetch });
+    const client = createBeaconClient({
+      store, fetchImpl: mockFetch, nowImpl: () => (1606824023 + headSlot * 12) * 1000,
+    });
     const snap1 = await client.collectSnapshot();
     const v1 = snap1.validators[0];
 
@@ -2800,7 +2780,8 @@ test("withdrawal sweep estimation uses near-field local sampling, exact countdow
     })); // cursor = 151_400, 16 automatic sweeps/block, 200 indices ahead of 151_600
 
     let exactQueryCount = 0;
-    let proposerDuties = [];
+    // Current-epoch duties are cached. Both upcoming slots are known on the first poll.
+    const proposerDuties = [2, 4].map((delta) => ({ slot: String(headSlot + delta), validator_index: "151600" }));
     const blockBySlot = new Map();
     const mockFetchExact = async (url, opts) => {
       const parsed = new URL(url);
@@ -2818,7 +2799,9 @@ test("withdrawal sweep estimation uses near-field local sampling, exact countdow
       return mockFetch(url, opts);
     };
 
-    const client2 = createBeaconClient({ store: store2, fetchImpl: mockFetchExact });
+    const client2 = createBeaconClient({
+      store: store2, fetchImpl: mockFetchExact, nowImpl: () => (1606824023 + headSlot * 12) * 1000,
+    });
     const snapExact = await client2.collectSnapshot();
     const vExact = snapExact.validators[0];
     // Exactly 159 sweepable validators in [151_401..151_599]
@@ -2834,7 +2817,6 @@ test("withdrawal sweep estimation uses near-field local sampling, exact countdow
     // An EIP-7002-only block 2 slots later must NOT overwrite the sweep cursor to an arbitrary index
     const queriesBefore = exactQueryCount;
     headSlot += 2;
-    proposerDuties = [{ slot: String(headSlot), validator_index: "151600" }];
     blockBySlot.set(String(headSlot), {
       data: {
         message: {
@@ -2857,7 +2839,6 @@ test("withdrawal sweep estimation uses near-field local sampling, exact countdow
     // Advancing the real sweep cursor inside the exact window updates exact validatorsAhead in memory
     // with ZERO additional validator probe calls.
     headSlot += 2;
-    proposerDuties = [{ slot: String(headSlot), validator_index: "151600" }];
     blockBySlot.set(String(headSlot), {
       data: {
         message: {
@@ -3095,7 +3076,7 @@ test("daily attestation rewards aggregate per local day for validators and group
   });
 });
 
-test("Beacon client flags stalled wall-clock head, stale finality, optimistic sync, and backfills downtime attestation gaps", async () => {
+test("Beacon client flags stalled wall-clock head, stale finality, optimistic sync, and skips downtime attestation gaps", async () => {
   const genesis = 1606824023;
   // Wall clock at epoch 496,611 slot 23/32 (slot 15,891,575)
   const liveSlot = 496_611 * 32 + 23;
@@ -3129,10 +3110,7 @@ test("Beacon client flags stalled wall-clock head, stale finality, optimistic sy
   assert.equal(stalledHealth.finalityStale, true);
   assert.equal(stalledHealth.finalityHealthy, false);
 
-  // 2. End-to-end: stalled head marks validator liveness "stale" and triggers critical stalled alert;
-  //    then optimistic sync triggers optimistic warning;
-  //    then synced recovery backfills recent missed epochs and flags validator "offline",
-  //    and finally flips back to "online" once attesting again.
+  // No validator queries until the head is live and execution has caught up.
   await withTempDir(async (dir) => {
     const store = createStore({
       dataDir: dir,
@@ -3153,8 +3131,7 @@ test("Beacon client flags stalled wall-clock head, stale finality, optimistic sy
     store.save();
 
     let mode = "stalled";
-    const rewardEpochsRequested = [];
-    const prunedBeforeEpoch = 496_605;
+    const livenessRequested = [];
 
     const mockFetch = async (url, opts = {}) => {
       const p = new URL(url).pathname;
@@ -3245,36 +3222,9 @@ test("Beacon client flags stalled wall-clock head, stale finality, optimistic sy
       if (p === "/eth/v1/beacon/states/head/sync_committees") return { data: { validators: [] } };
       if (p.startsWith("/eth/v1/validator/duties/proposer/")) return { data: [] };
       if (p.startsWith("/eth/v2/beacon/blocks/")) return { data: null };
-      if (p.startsWith("/eth/v1/beacon/rewards/attestations/") && opts.method === "POST") {
-        const ep = Number(p.split("/").pop());
-        rewardEpochsRequested.push(ep);
-        if (mode !== "stalled" && ep < prunedBeforeEpoch) {
-          const err = new Error(`Beacon API 404 on ${p}`);
-          err.status = 404;
-          throw err;
-        }
-        if (ep === 496_213 || ep >= 496_610) {
-          return {
-            data: {
-              ideal_rewards: [
-                { effective_balance: "32000000000", source: "2100", target: "3900", head: "2192" },
-              ],
-              total_rewards: [
-                { validator_index: "482910", source: "2100", target: "3900", head: "2192" },
-              ],
-            },
-          };
-        }
-        return {
-          data: {
-            ideal_rewards: [
-              { effective_balance: "32000000000", source: "2100", target: "3900", head: "2192" },
-            ],
-            total_rewards: [
-              { validator_index: "482910", source: "-2100", target: "-3900", head: "0" },
-            ],
-          },
-        };
+      if (p.startsWith("/eth/v1/validator/liveness/") && opts.method === "POST") {
+        livenessRequested.push(Number(p.split("/").pop()));
+        return { data: [{ index: "482910", is_live: mode === "recovered_online" }] };
       }
       throw new Error(`Unexpected mock URL ${p}`);
     };
@@ -3292,7 +3242,8 @@ test("Beacon client flags stalled wall-clock head, stale finality, optimistic sy
     assert.equal(stalledSnap.node.isSyncing, true);
     assert.equal(stalledSnap.finality.stale, true);
     assert.equal(stalledSnap.finality.healthy, false);
-    assert.equal(stalledSnap.validators[0].liveness, "stale");
+    assert.equal(stalledSnap.pollingPaused, true);
+    assert.deepEqual(stalledSnap.validators, []);
 
     const stalledFindings = evaluateAlertConditions({
       rules: store.getState().rules,
@@ -3304,7 +3255,7 @@ test("Beacon client flags stalled wall-clock head, stale finality, optimistic sy
     assert.equal(stallAlert.severity, "critical");
     assert.match(stallAlert.title, /stalled/i);
 
-    // Phase 2: CL caught up to live head, EL still optimistic (and downtime epochs backfilled newest-first)
+    // Phase 2: CL caught up to live head, EL still optimistic
     mode = "optimistic";
     const optSnap = await client.collectSnapshot();
     assert.equal(optSnap.node.headStale, false);
@@ -3313,12 +3264,8 @@ test("Beacon client flags stalled wall-clock head, stale finality, optimistic sy
     assert.equal(optSnap.finality.stale, false);
     assert.equal(optSnap.finality.healthy, true);
 
-    // Backfill fetched 496,609 and walked backward through 496,608..496,605, stopping at pruned 496,604
-    assert.ok(rewardEpochsRequested.includes(496_609));
-    assert.ok(rewardEpochsRequested.includes(496_608));
-    assert.ok(rewardEpochsRequested.includes(496_605));
-    assert.ok(optSnap.validators[0].consecutiveMisses >= 5);
-    assert.equal(optSnap.validators[0].liveness, "offline");
+    assert.equal(optSnap.pollingPaused, true);
+    assert.deepEqual(livenessRequested, []);
 
     const optFindings = evaluateAlertConditions({
       rules: store.getState().rules,
@@ -3326,10 +3273,15 @@ test("Beacon client flags stalled wall-clock head, stale finality, optimistic sy
       prometheus: { connected: true },
     });
     assert.ok(optFindings.some((f) => f.key === "beacon:optimistic"));
-    assert.ok(optFindings.some((f) => f.key === "missed_attestations:482910"));
+    assert.ok(!optFindings.some((f) => f.key === "missed_attestations:482910"));
     assert.equal(optFindings.some((f) => f.key === "beacon:syncing"), false);
 
-    // Phase 3: EL finished syncing, validator attested in epoch 496,610 (head at 496,612)
+    mode = "recovered";
+    const recovered = await client.collectSnapshot();
+    assert.deepEqual(livenessRequested, [496_610]);
+    assert.equal(recovered.validators[0].consecutiveMisses, 1);
+
+    // Phase 3: EL finished syncing, validator attested in epoch 496,611 (head at 496,612)
     mode = "recovered_online";
     currentNowMs = (genesis + (liveSlot + 32) * 12 + 5) * 1000;
     const onlineSnap = await client.collectSnapshot();

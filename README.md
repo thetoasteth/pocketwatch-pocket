@@ -21,7 +21,7 @@ PocketWatch is designed strictly for **read-only observability**:
 
 1. **PocketWatch Web Console & Alerting Engine (`app/`, entrypoint on port `8080`)**
    - **Live Slot & Epoch Chronometer:** Reads `/eth/v1/config/spec` automatically to adapt slot duration, slots per epoch, sync committee period, and balance units across Ethereum mainnet, testnets, and Gnosis Chain.
-   - **Validator Watchlist, Grouping & Attestation Ribbons:** Track validator indices or `0x` pubkeys (including Pectra `0x02` compounding validators) organized into optional custom groups with per-group filtering and summaries, 32-epoch attestation ribbons (inactivity-leak aware), source/target/head vote ledgers, protocol-weighted attestation efficiency %, balance trajectory sparklines, 24h/7d delta, sweep-adjusted APR estimates, upcoming/historical block proposals, sync committee tracking, and observed withdrawal sweeps.
+   - **Validator Watchlist, Grouping & Attestation Ribbons:** Track validator indices or `0x` pubkeys (including Pectra `0x02` compounding validators) organized into optional custom groups with per-group filtering and summaries, recent activity ribbons, Prysm vote ledgers and attestation efficiency via Prometheus, daily balance changes, 24h/7d delta, sweep-adjusted APR estimates, upcoming/historical block proposals, sync committee tracking, and observed withdrawal sweeps.
    - **Self-Hosted Push Alerts & Dead-Man's-Switch Heartbeat:** Built-in alert rules with timeouts, per-channel retry on delivery failures, cooldowns, silence-on-acknowledge, source-aware auto-resolution (active alerts stay active instead of falsely resolving if a data source goes offline), incident log, delivery to **Discord**, **ntfy**, **Telegram**, or **generic JSON webhooks**, explicit stale-data/disconnected UI warnings, and an optional external **dead-man's-switch heartbeat** (`HEARTBEAT_URL` for Healthchecks.io, Uptime Kuma, etc.) so you are notified if PocketWatch itself goes offline.
    - **Sample Preview Mode:** Toggle **Sample Preview** in the top bar to explore every view before connecting your live validator.
    - **Built-in `/grafana/` Proxy:** Jump straight into any pre-provisioned Grafana dashboard over the same Pockets URL and Tailscale Serve HTTPS session.
@@ -63,6 +63,41 @@ PocketWatch is designed strictly for **read-only observability**:
 | `TELEGRAM_CHAT_ID` | plain | No | *(editable in UI)* | `-1001234567890` |
 | `HEARTBEAT_URL` | secret | No | *(editable in UI)* | `https://hc-ping.com/<uuid>` |
 
+## Beacon node load
+
+PocketWatch never requests Beacon attestation, sync committee or block rewards. There is no setting to enable them. [Prysm can reconstruct historical state](https://github.com/OffchainLabs/prysm/blob/v7.4.0/beacon-chain/rpc/eth/rewards/handlers.go#L217-L287) even for a request about one validator.
+
+### Prysm vote efficiency and balances
+
+Set `VC_METRICS_URL` to the Prysm **validator client** metrics endpoint (typically port 8081). Keep the Beacon API connected for watched public keys, balances, duties and node health. PocketWatch automatically reads the existing Prometheus scrapes. The default 15-second scrape interval works well. Prysm needs per-account metrics and performance logging for these gauges. See the [Prysm validator flags](https://prysm.offchainlabs.com/docs/reference/cli/validator/) for `--disable-account-metrics` and `--disable-rewards-penalties-logging`.
+
+- **Vote efficiency** uses [Prysm’s source, target and head gauges](https://github.com/OffchainLabs/prysm/blob/v7.4.0/validator/client/metrics.go#L346-L400) with weights 14, 26 and 14 out of 54. This measures timely votes. The percentage of possible rewards earned can differ. The app shows how many of the last 32 epochs have usable reports.
+- **Timing** follows [Prysm’s report schedule](https://github.com/OffchainLabs/prysm/blob/v7.4.0/validator/client/metrics.go#L248-L299). At the end of epoch N the validator reports on epoch N−1. PocketWatch waits for the next scrape window and checks for a change across the boundary. Missing, ambiguous or unchanged gauges are excluded. For those keys only, a [head-state liveness check](https://github.com/OffchainLabs/prysm/blob/v7.4.0/beacon-chain/rpc/eth/validator/handlers.go#L1588-L1634) supports activity alerts without supplying a vote score.
+- **Net change** in the ledger compares two consecutive verified `validator_balance` reports in Gwei. It includes rewards, penalties, deposits and withdrawals. Prysm 7.4.0 logs the separate reward delta but does not publish it in these gauges. The daily chart and APR use saved Beacon balance observations adjusted for observed withdrawals. Gaps, deposits and missed withdrawals can affect these estimates. Execution tips and MEV remain separate.
+
+### Beacon load and memory protection
+
+Point `CL_METRICS_URL` at the same Beacon node as `BEACON_API_URL`, and `NODE_EXPORTER_URL` at its host. PocketWatch checks `/eth/v1/node/syncing` at startup and when the Beacon URL changes. After a healthy response it checks sync through the existing Prometheus scrapes every 15 seconds by default.
+
+PocketWatch infers health from two successful Prysm scrapes. The head and valid fork choice counter must advance, with no increase or reset in optimistic or invalid counters. The latest scrape must be within 30 seconds, the head within three slots of the local clock in the current epoch, and checkpoints consistent. A missed slot, stale or missing metrics, an epoch mismatch or a failed request can trigger a direct sync check. The dashboard identifies Prometheus readings. Only the [direct sync endpoint](https://github.com/OffchainLabs/prysm/blob/v7.4.0/beacon-chain/rpc/eth/node/handlers.go#L30-L54) reports live optimistic and execution connection flags. A fault between scrapes may take time to appear. Once the node reports a fault, a healthy direct response is required before switching back to metrics.
+
+Fresh metrics also supply client version, finality and watched sync committee membership. Missing or inconsistent data falls back to the Beacon API. Samples over 45 seconds old are excluded.
+
+Watched balances and statuses refresh about once per minute, or every 15 seconds near a predicted sweep. The dashboard shows the observation time. Cached values never create new balance observations. PocketWatch caches proposer duties per epoch and sync committee membership per period. Validator requests run one at a time and pause during sync, head or finality lag, optimistic execution or execution outages. Timeouts, network errors, HTTP 429 and server errors on validator requests trigger a cooldown starting at one minute and doubling up to 30 minutes. PocketWatch skips historical attestation backfill.
+
+Optional Beacon and execution polling pauses automatically when either signal crosses its threshold.
+
+| Prometheus signal | Pause | Resume after one minute |
+| --- | --- | --- |
+| Beacon process resident memory (`process_resident_memory_bytes`) | ≥ 16 GiB | ≤ 14 GiB |
+| Host available RAM (`node_memory_MemAvailable_bytes` / `node_memory_MemTotal_bytes`) | ≤ 10% | ≥ 15% |
+
+Each trigger needs its own fresh readings to activate and recover. Missing metrics cannot start protection or clear an existing pause. The dashboard shows the pause reason. Node sync checks, Prometheus monitoring and vote collection for previously resolved keys continue. This limits PocketWatch traffic and cannot prevent memory spikes inside the node.
+
+Sweep forecasts sample the Beacon validator registry every 12 hours and sample only the nearest eligible validator in detail. The sweep cursor refreshes about every three minutes, or every minute near a sweep. A balance drop triggers a check of recent blocks for actual withdrawals. Execution RPC handles both checks when available.
+
+For metrics-only monitoring, leave the Beacon URL empty in both Setup and the `BEACON_API_URL` runtime variable. Configure the Prometheus targets independently.
+
 ## Enabling Read-Only Metrics & Beacon API by Client
 
 Replace `<NODE_IP>` with your validator's **Tailscale IP** (e.g. `100.64.0.10`) or **private LAN IP** (e.g. `192.168.1.50`).
@@ -93,12 +128,14 @@ Replace `<NODE_IP>` with your validator's **Tailscale IP** (e.g. `100.64.0.10`) 
 - **`node_exporter` (`NODE_EXPORTER_URL`):** `--web.listen-address=<NODE_IP>:9100` → `http://<NODE_IP>:9100/metrics`
 - **MEV-Boost (`MEV_BOOST_METRICS_URL`):** expose metrics on `<NODE_IP>` (e.g. `http://<NODE_IP>:18551/metrics`)
 
-### Optional Execution RPC for Tips & MEV (`EXECUTION_RPC_URL`)
+### Optional execution RPC for withdrawals, tips and MEV (`EXECUTION_RPC_URL`)
 
-Block proposal consensus rewards and sync committee rewards come from the Beacon API automatically. To also show the execution-layer income of each proposed block (priority fees for locally built blocks, or the builder payment for MEV-Boost blocks), point PocketWatch at your execution client's **read-only** JSON-RPC:
+Connect your execution client's **read-only** JSON-RPC in Setup or set `EXECUTION_RPC_URL`. PocketWatch checks the chain ID against the Beacon spec and requests blocks with transaction hashes only. It matches the latest timestamp to the Beacon head and follows parent hashes and block numbers across skipped slots. When using Prometheus, the execution head can be newer than the sampled head up to the current clock slot. Amounts come directly from [execution payload withdrawals](https://eips.ethereum.org/EIPS/eip-4895) in Gwei. Withdrawal indices prevent double counting across sources.
+
+If execution data is unavailable or inconsistent, cursor checks and likely withdrawals use Beacon blocks. Small decreases away from a sweep only trigger execution checks. The scan covers the interval between balance observations, capped at roughly 90 seconds (20 slots maximum). Records are observations at the chain head. Reorgs, longer gaps, or withdrawals masked by simultaneous balance increases can affect coverage.
 
 - Enable only the `eth` namespace (Geth/Reth `--http.api eth`, Nethermind `--JsonRpc.EnabledModules Eth`, Besu `--rpc-http-api=ETH`) and bind it to `<NODE_IP>` on your LAN/Tailscale network, firewalled to the PocketWatch host.
-- PocketWatch only calls `eth_chainId`, `eth_getBlockByNumber`, and `eth_getBlockReceipts` (falling back to `eth_getTransactionReceipt`), and only for blocks your validators propose.
+- PocketWatch uses `eth_chainId` and `eth_getBlockByNumber`. Only proposal pricing requests full transactions and `eth_getBlockReceipts` (falling back to `eth_getTransactionReceipt`).
 - Never use the Engine API (`8551`) or its JWT secret — PocketWatch rejects them.
 
 ## Mobile & Remote Access via Tailscale Serve

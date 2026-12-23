@@ -290,8 +290,12 @@ export function evaluateAlertConditions({
           key: `missed_attestations:${v.index}`,
           rule: "missed_attestations",
           severity: v.consecutiveMisses >= rules.missedAttestationsStreak + 2 ? "critical" : "warning",
-          title: `Validator #${v.index} missed ${v.consecutiveMisses} consecutive attestations`,
-          message: `Validator #${v.index} has missed ${v.consecutiveMisses} consecutive epochs (threshold: ${rules.missedAttestationsStreak}). Check beacon and validator client logs.`,
+          title: v.participationSource === "liveness"
+            ? `No activity observed for validator #${v.index} for ${v.consecutiveMisses} epochs`
+            : `Validator #${v.index} missed ${v.consecutiveMisses} consecutive attestations`,
+          message: v.participationSource === "liveness"
+            ? "The Beacon API reported no participation in consecutive checks. Verify the validator client logs."
+            : `Validator #${v.index} has missed ${v.consecutiveMisses} consecutive epochs (threshold: ${rules.missedAttestationsStreak}). Check beacon and validator client logs.`,
         });
       }
     }
@@ -635,6 +639,12 @@ export function createAlertManager({
     const shouldHoldResolution = (active) => {
       if (!isRuleEnabled(rules, active.rule)) return false;
       if (BEACON_RULES.has(active.rule) && beaconUnavailable) return true;
+      if (active.rule === "finality_delay" && beacon?.memoryPressure && !beacon.finality) return true;
+      if (active.rule === "sync_committee" && beacon?.syncCommittee?.available === false) return true;
+      if (active.rule === "missed_attestations") {
+        const validator = beacon?.validators?.find((v) => String(v.index) === active.key.split(":")[1]);
+        if (beacon?.pollingPaused || ["unknown", "stale"].includes(validator?.liveness)) return true;
+      }
       if (PROMETHEUS_RULES.has(active.rule) && prometheusUnavailable) return true;
       if (active.rule === "client_update") {
         const parts = String(active.key || "").split(":");

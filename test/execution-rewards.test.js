@@ -95,7 +95,7 @@ test("execution rewards: priority fees for local blocks and builder payment for 
   assert.equal(mev.paidTo, PROPOSER_FEE_RECIPIENT);
 });
 
-test("beacon client records exact proposal, sync committee, and execution rewards", async () => {
+test("beacon client records execution rewards and skips all Beacon rewards, including on sync duty", async () => {
   await withTempDir(async (dir) => {
     const store = createStore({
       dataDir: dir,
@@ -108,7 +108,7 @@ test("beacon client records exact proposal, sync committee, and execution reward
     const headSlot = 9_600_100;
     const proposalSlot = 9_600_099;
     const blockHash = "0x" + "ab".repeat(32);
-    const syncSlotsQueried = [];
+    const rewardRequests = [];
 
     const mockBeacon = async (url, opts = {}) => {
       const p = new URL(url).pathname;
@@ -157,15 +157,7 @@ test("beacon client records exact proposal, sync committee, and execution reward
           },
         };
       }
-      if (p === `/eth/v1/beacon/rewards/blocks/${proposalSlot}`) {
-        return { data: { proposer_index: "482910", total: "35210000", attestations: "33000000", sync_aggregate: "2210000" } };
-      }
-      if (p.startsWith("/eth/v1/beacon/rewards/sync_committee/") && opts.method === "POST") {
-        syncSlotsQueried.push(Number(p.split("/").pop()));
-        assert.deepEqual(opts.body, ["482910"]);
-        return { data: [{ validator_index: "482910", reward: "10500" }] };
-      }
-      if (p.startsWith("/eth/v1/beacon/rewards/attestations/")) return { data: { total_rewards: [] } };
+      if (p.includes("/rewards/")) rewardRequests.push(p);
       throw new Error(`Unexpected mock URL ${p}`);
     };
 
@@ -196,29 +188,24 @@ test("beacon client records exact proposal, sync committee, and execution reward
       getUrl: () => store.getEffectiveExecutionRpcUrl(),
       fetchImpl: mockExecutionFetch,
     });
-    const client = createBeaconClient({ store, fetchImpl: mockBeacon, execution });
+    const client = createBeaconClient({
+      store, fetchImpl: mockBeacon, execution, nowImpl: () => (1606824023 + headSlot * 12) * 1000,
+    });
     const snap = await client.collectSnapshot();
 
     const proposal = snap.proposals.find((p) => p.slot === proposalSlot);
     assert.equal(proposal.status, "proposed");
     assert.equal(proposal.blockNumber, 21_400_118);
     assert.equal(proposal.feeRecipient, BUILDER);
-    assert.equal(proposal.clRewardGwei, 35_210_000);
+    assert.equal(proposal.clRewardGwei, undefined);
     assert.equal(proposal.elRewardGwei, 61_840_000);
     assert.equal(proposal.elKind, "mev-boost");
     assert.equal(proposal.builder, "beaverbuild.org");
     // MEV-Boost payment is read from the block itself, so receipts are never requested.
     assert.deepEqual(rpcCalls, ["eth_getBlockByNumber"]);
 
-    // Sync committee reward for the slot just behind head was recorded (with slot dedupe).
-    assert.deepEqual(syncSlotsQueried, [headSlot - 1]);
-    const syncEpoch = Math.floor((headSlot - 1) / 32);
-    assert.deepEqual(store.getState().history.syncRewards["482910"], [
-      { epoch: syncEpoch, rewardGwei: 10_500, lastSlot: headSlot - 1 },
-    ]);
-    // Replaying the same slot after a restart must not double-count it.
-    store.recordSyncReward("482910", syncEpoch, 10_500, headSlot - 1);
-    assert.equal(store.getState().history.syncRewards["482910"][0].rewardGwei, 10_500);
+    assert.deepEqual(rewardRequests, []);
+    assert.deepEqual(snap.syncCommittee.watchedInCommittee, ["482910"]);
 
     // Settings expose only a masked preview of the RPC URL (never the raw URL or secret path).
     const view = store.getSafeSettingsView();
