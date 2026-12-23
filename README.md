@@ -1,5 +1,12 @@
 # PocketWatch
 
+> [!WARNING]
+> **Possible memory pressure on Prysm 7.4.0 with `main`**
+>
+> A node running Prysm 7.4.0 alongside PocketWatch ran out of memory after Prysm's memory use spiked to about 20 GB. PocketWatch's historical reward requests on `main` may have contributed. The cause is still unconfirmed.
+>
+> If you're testing PocketWatch with Prysm, see [`feature/reduce-beacon-load`](https://github.com/thetoasteth/pocketwatch-pocket/tree/feature/reduce-beacon-load). It removes historical reward requests and reduces Beacon API polling. **The branch is experimental.** Live-node testing is planned for January 1, 2027.
+
 Read-only Ethereum solo-staking console and validator monitoring stack for [Pockets](https://github.com/runpockets/pockets). Combines a **desktop-first (mobile-friendly) PocketWatch web app** with **Prometheus** scraping, **pre-provisioned Grafana dashboards** (served seamlessly at `/grafana/`), and **self-hosted push alerts**.
 
 <img width="2095" height="1016" alt="Pockets UI" src="https://github.com/user-attachments/assets/6cb4e34b-9167-48e6-a3d6-14bb941add91" />

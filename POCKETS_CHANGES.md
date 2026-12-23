@@ -49,3 +49,4 @@ lines added since the last Update as that version's summary.
 - Exclude Prometheus history from backups using Compose volume bindings
 - Detect stalled beacon head lag, optimistic sync, stale finality, and offline validator liveness with post-downtime attestation backfill
 - Add inline cancel action and Escape exit for creating validator groups, display 24h, 7d, and 1m consensus APR, and hide wrapped dot separators
+- Warn about possible Prysm memory pressure on main and link to the experimental branch
